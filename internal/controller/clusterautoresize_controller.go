@@ -32,6 +32,7 @@ import (
 	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	autoscalev1 "example.io/auto-resize-controller/api/v1"
 	"example.io/auto-resize-controller/internal/decision"
@@ -83,6 +84,7 @@ func (r *ClusterAutoResizeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	// Not the request's logger: it carries an empty "namespace" key, which would
 	// clash with the workload's.
 	log := ctrl.Log.WithName("autoresize")
+	ctx = logf.IntoContext(ctx, log)
 
 	var policy autoscalev1.ClusterAutoResize
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
@@ -97,7 +99,7 @@ func (r *ClusterAutoResizeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		log.Error(err, "Invalid policy, nothing is evaluated until it is fixed")
 		return ctrl.Result{}, nil
 	}
-	if err := r.evaluateCluster(ctx, log, policy.Spec, cfg); err != nil {
+	if err := r.evaluateCluster(ctx, policy.Spec, cfg); err != nil {
 		// A gap breaks the "continuously above" evidence, so all timers start over.
 		r.workloads = nil
 		log.Error(err, "Evaluation failed, nothing was changed")
@@ -106,7 +108,7 @@ func (r *ClusterAutoResizeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 }
 
 func (r *ClusterAutoResizeReconciler) evaluateCluster(
-	ctx context.Context, log logr.Logger, spec autoscalev1.ClusterAutoResizeSpec, cfg decision.Config,
+	ctx context.Context, spec autoscalev1.ClusterAutoResizeSpec, cfg decision.Config,
 ) error {
 	var replicaSets appsv1.ReplicaSetList
 	var pods corev1.PodList
@@ -169,12 +171,12 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 		var result decision.Result
 		result, t.state = decision.Evaluate(cfg, now, w, t.state)
 
-		wlog := log.WithValues("namespace", rs.Namespace, "replicaSet", rs.Name)
-		t.reportNotes(wlog, result.Notes)
+		log := logf.FromContext(ctx).WithValues("namespace", rs.Namespace, "replicaSet", rs.Name)
+		t.reportNotes(log, result.Notes)
 		if spec.Mode == autoscalev1.ModeResize {
-			r.resize(ctx, wlog, live, result.Changes)
+			r.resize(logf.IntoContext(ctx, log), live, result.Changes)
 		} else {
-			t.reportDryRun(wlog, result.Changes)
+			t.reportDryRun(log, result.Changes)
 		}
 	}
 	return nil
@@ -183,8 +185,9 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 // resize sends one patch per pod and resource, so that a rejected memory change does
 // not hold back CPU.
 func (r *ClusterAutoResizeReconciler) resize(
-	ctx context.Context, log logr.Logger, pods map[string]*corev1.Pod, changes []decision.Change,
+	ctx context.Context, pods map[string]*corev1.Pod, changes []decision.Change,
 ) {
+	log := logf.FromContext(ctx)
 	type patchKey struct {
 		pod      string
 		resource decision.Resource

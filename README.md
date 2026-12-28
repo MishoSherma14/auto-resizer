@@ -39,27 +39,37 @@ Also skipped: `kube-system` (always), pods with pod-level resources, StatefulSet
 
 To opt a workload out, annotate its Deployment with `autoscale.example.io/enabled: "false"`. To opt back in, change the value to `"true"`. Removing the annotation is not enough, because the Deployment controller does not remove it from the ReplicaSet.
 
-## Running
+## Installation
 
-Start on a test cluster only:
-
-```bash
-make docker-build docker-push IMG=<registry>/auto-resize-controller:<tag>
-```
+Start on a test cluster. The cluster needs metrics-server.
 
 ```bash
-make deploy IMG=<registry>/auto-resize-controller:<tag>
+helm install auto-resizer oci://ghcr.io/mishosherma14/charts/auto-resizer --namespace auto-resizer --create-namespace
 ```
+
+The default mode is `DryRun`, which only logs what would be done:
 
 ```bash
-kubectl apply -f config/samples/autoscale_v1_clusterautoresize.yaml
+kubectl logs -n auto-resizer -l app.kubernetes.io/instance=auto-resizer -f
 ```
 
-The default mode is `DryRun`, which only logs. For real resizes set `spec.mode: Resize`.
+When the decisions look right, switch to real resizes:
 
 ```bash
-kubectl logs -n auto-resize-controller-system -l control-plane=controller-manager -f
+helm upgrade auto-resizer oci://ghcr.io/mishosherma14/charts/auto-resizer --namespace auto-resizer --reuse-values --set policy.spec.mode=Resize
 ```
+
+All settings are in [values.yaml](charts/auto-resizer/values.yaml). Pin a version with `--version`.
+
+```bash
+helm uninstall auto-resizer --namespace auto-resizer
+```
+
+Uninstalling stops the controller. Pods keep their current size until they are recreated. Helm neither upgrades nor deletes the CRD.
+
+## Releasing
+
+Pushing a tag such as `v0.1.0` publishes the image, the chart and a GitHub release.
 
 ## Development
 

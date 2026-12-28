@@ -1,0 +1,8 @@
+{{- if .Values.policy.create -}}
+apiVersion: autoscale.example.io/v1
+kind: ClusterAutoResize
+metadata:
+  name: default
+  labels: {{- include "auto-resizer.labels" . | nindent 4 }}
+spec: {{- toYaml .Values.policy.spec | nindent 2 }}
+{{- end }}

@@ -1,0 +1,11 @@
+apiVersion: v2
+name: auto-resizer
+description: Resizes the CPU and memory of running pods in place, without restarts
+type: application
+# Both versions are replaced by the release workflow with the git tag.
+version: 0.0.0
+appVersion: "0.0.0"
+kubeVersion: ">=1.33.0-0"
+home: https://github.com/MishoSherma14/auto-resizer
+sources:
+- https://github.com/MishoSherma14/auto-resizer

@@ -1,0 +1,6 @@
+Mode: {{ if .Values.policy.create }}{{ .Values.policy.spec.mode }}{{ else }}no policy created, nothing is evaluated{{ end }}
+
+Watch the decisions:
+  kubectl logs -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }} -f
+
+metrics-server must be running in the cluster.

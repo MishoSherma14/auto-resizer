@@ -1,0 +1,38 @@
+image:
+  repository: ghcr.io/mishosherma14/auto-resizer
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# One replica is active, the others wait for the leader lease.
+replicas: 2
+
+# Memory follows the number of pods and ReplicaSets, which are all cached.
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# The ClusterAutoResize object named "default". With create: false nothing is
+# evaluated until you create it yourself.
+policy:
+  create: true
+  spec:
+    # DryRun only logs what would be done. Set to Resize to act.
+    mode: DryRun
+    targetUtilization: 80
+    scaleUpAfter: 30s
+    scaleDownAfter: 30m
+    maxPerPod:
+      cpu: "4"
+      memory: 8Gi
+    maxGrowthFactor: 4
+    excludeNamespaces:
+    - kube-system
