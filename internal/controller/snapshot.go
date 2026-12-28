@@ -16,6 +16,7 @@ limitations under the License.
 package controller
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"time"
@@ -24,6 +25,7 @@ import (
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
 
 	autoscalev1 "example.io/auto-resize-controller/api/v1"
@@ -37,6 +39,11 @@ const (
 
 	// maxSampleAge tolerates metrics-server's default 60s resolution plus delay.
 	maxSampleAge = 2 * time.Minute
+
+	// These annotations on an HPA record a raised maxReplicas: its value before, and the
+	// value the controller set.
+	originalMaxAnnotation = "autoscale.example.io/original-max-replicas"
+	raisedMaxAnnotation   = "autoscale.example.io/raised-max-replicas"
 
 	// startupGrace is how long a pod that is not ready is presumed to be starting.
 	startupGrace = 5 * time.Minute
@@ -52,8 +59,12 @@ func policyConfig(spec autoscalev1.ClusterAutoResizeSpec) (decision.Config, erro
 			decision.CPU:    spec.MaxPerPod.CPU.MilliValue(),
 			decision.Memory: spec.MaxPerPod.Memory.Value(),
 		},
-		MaxGrowthFactor: int64(spec.MaxGrowthFactor),
-		MaxSampleAge:    maxSampleAge,
+		MaxGrowthFactor:   int64(spec.MaxGrowthFactor),
+		MaxReplicasFactor: 2,
+		MaxSampleAge:      maxSampleAge,
+	}
+	if spec.MaxReplicasFactor != nil {
+		cfg.MaxReplicasFactor = int64(*spec.MaxReplicasFactor)
 	}
 	if cfg.TargetUtilization == 0 {
 		cfg.TargetUtilization = 80
@@ -88,6 +99,22 @@ func policyConfig(spec autoscalev1.ClusterAutoResizeSpec) (decision.Config, erro
 	return cfg, nil
 }
 
+// namespaceFilter reports which namespaces are managed.
+func namespaceFilter(spec autoscalev1.ClusterAutoResizeSpec) func(string) bool {
+	excluded := sets.New(spec.ExcludeNamespaces...).
+		Insert(metav1.NamespaceSystem, metav1.NamespacePublic, corev1.NamespaceNodeLease)
+	included := sets.New(spec.IncludeNamespaces...)
+	return func(ns string) bool {
+		return !excluded.Has(ns) && (included.Len() == 0 || included.Has(ns))
+	}
+}
+
+// systemCritical recognizes cluster components outside kube-system, such as a CNI.
+func systemCritical(rs *appsv1.ReplicaSet) bool {
+	class := rs.Spec.Template.Spec.PriorityClassName
+	return class == "system-cluster-critical" || class == "system-node-critical"
+}
+
 // optedOut reads the ReplicaSet because the Deployment controller copies Deployment
 // annotations to it. An unreadable value counts as opted out.
 func optedOut(rs *appsv1.ReplicaSet) bool {
@@ -103,20 +130,62 @@ func optedOut(rs *appsv1.ReplicaSet) bool {
 
 type targetKey struct{ namespace, kind, name string }
 
+// scaler is an HPA with what the rules need to know about it.
+type scaler struct {
+	decision.HPA
+	object *autoscalingv2.HorizontalPodAutoscaler
+}
+
 // indexHPAs indexes the HPAs by their target. An HPA without a CPU metric will not
 // react to CPU load, so for the CPU rule it does not exist.
-func indexHPAs(hpas []autoscalingv2.HorizontalPodAutoscaler) map[targetKey]decision.HPA {
-	out := map[targetKey]decision.HPA{}
+func indexHPAs(hpas []autoscalingv2.HorizontalPodAutoscaler) map[targetKey]scaler {
+	out := map[targetKey]scaler{}
 	for i := range hpas {
 		h := &hpas[i]
 		ref := h.Spec.ScaleTargetRef
-		out[targetKey{h.Namespace, ref.Kind, ref.Name}] = decision.HPA{
+		original, changed := originalMax(h)
+		out[targetKey{h.Namespace, ref.Kind, ref.Name}] = scaler{object: h, HPA: decision.HPA{
 			Exists:            scalesOnCPU(h),
 			AtMax:             h.Status.CurrentReplicas >= h.Spec.MaxReplicas,
 			TargetUtilization: utilizationTargets(h),
-		}
+			CurrentReplicas:   int64(h.Status.CurrentReplicas),
+			MaxReplicas:       int64(h.Spec.MaxReplicas),
+			OriginalMax:       original,
+			ChangedElsewhere:  changed,
+		}}
 	}
 	return out
+}
+
+// originalMax returns maxReplicas from before the controller raised it, and whether
+// someone else has changed it since.
+func originalMax(h *autoscalingv2.HorizontalPodAutoscaler) (original int64, changed bool) {
+	current := int64(h.Spec.MaxReplicas)
+	original, err1 := strconv.ParseInt(h.Annotations[originalMaxAnnotation], 10, 32)
+	raised, err2 := strconv.ParseInt(h.Annotations[raisedMaxAnnotation], 10, 32)
+	if err1 != nil || err2 != nil || original < 1 {
+		return current, false
+	}
+	return original, raised != current
+}
+
+// hpaPatch names the resourceVersion, so a concurrent change by someone else wins.
+func hpaPatch(s scaler, action decision.HPAAction) ([]byte, int64, error) {
+	annotations := map[string]any{originalMaxAnnotation: nil, raisedMaxAnnotation: nil}
+	target := s.MaxReplicas
+	switch action {
+	case decision.HPARaise:
+		target++
+		annotations[originalMaxAnnotation] = strconv.FormatInt(s.OriginalMax, 10)
+		annotations[raisedMaxAnnotation] = strconv.FormatInt(target, 10)
+	case decision.HPARestore:
+		target = s.OriginalMax
+	}
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{"resourceVersion": s.object.ResourceVersion, "annotations": annotations},
+		"spec":     map[string]any{"maxReplicas": target},
+	})
+	return patch, target, err
 }
 
 // utilizationTargets returns the lowest target per resource. Only utilization targets
@@ -154,7 +223,7 @@ func scalesOnCPU(h *autoscalingv2.HorizontalPodAutoscaler) bool {
 }
 
 // hpaFor finds the HPA of the ReplicaSet's owner, or of a standalone ReplicaSet itself.
-func hpaFor(rs *appsv1.ReplicaSet, hpas map[targetKey]decision.HPA) decision.HPA {
+func hpaFor(rs *appsv1.ReplicaSet, hpas map[targetKey]scaler) scaler {
 	if owner := metav1.GetControllerOf(rs); owner != nil {
 		return hpas[targetKey{rs.Namespace, owner.Kind, owner.Name}]
 	}
@@ -180,6 +249,12 @@ func snapshotPod(rs *appsv1.ReplicaSet, pod *corev1.Pod, m *metricsv1beta1.PodMe
 			usage[c.Name] = c.Usage
 		}
 	}
+	oomKills := map[string]time.Time{}
+	for _, list := range [][]corev1.ContainerStatus{pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses} {
+		for _, s := range list {
+			oomKills[s.Name] = oomKilledAt(s)
+		}
+	}
 	base := map[string]corev1.ResourceRequirements{}
 	for _, c := range longRunning(&rs.Spec.Template.Spec) {
 		base[c.Name] = c.Resources
@@ -191,9 +266,20 @@ func snapshotPod(rs *appsv1.ReplicaSet, pod *corev1.Pod, m *metricsv1beta1.PodMe
 			Base:            sizes(base[c.Name]),
 			Usage:           amounts(usage[c.Name]),
 			RestartOnResize: restartOnResize(c),
+			OOMKilledAt:     oomKills[c.Name],
 		})
 	}
 	return out
+}
+
+func oomKilledAt(s corev1.ContainerStatus) time.Time {
+	var at time.Time
+	for _, t := range []*corev1.ContainerStateTerminated{s.State.Terminated, s.LastTerminationState.Terminated} {
+		if t != nil && t.Reason == "OOMKilled" && t.FinishedAt.After(at) {
+			at = t.FinishedAt.Time
+		}
+	}
+	return at
 }
 
 // longRunning returns the containers plus the sidecars, which are init containers

@@ -84,6 +84,12 @@ func run(cfg Config, w Workload, d time.Duration) Result {
 	return res
 }
 
+// atOnce evaluates once: what does not wait has to happen here.
+func atOnce(cfg Config, w Workload) Result {
+	res, _ := Evaluate(cfg, t0, w, State{})
+	return res
+}
+
 func hasNote(r Result, code NoteCode) bool {
 	for _, n := range r.Notes {
 		if n.Code == code {
@@ -121,7 +127,7 @@ func hotCPU(request, limit, usage int64) Container {
 // The example from the spec: 4 pods, request 500m, each using 800m, HPA at max.
 func TestSpecExample(t *testing.T) {
 	w := workload(4, HPA{Exists: true, AtMax: true}, hotCPU(500, 0, 800))
-	wantAll(t, run(config(), w, 30*time.Second), 4, CPU, Size{Request: 1000})
+	wantAll(t, atOnce(config(), w), 4, CPU, Size{Request: 1000})
 }
 
 func TestCPUBelowHPAMaxIsLeftToHPA(t *testing.T) {
@@ -129,16 +135,12 @@ func TestCPUBelowHPAMaxIsLeftToHPA(t *testing.T) {
 	wantNoChange(t, run(config(), w, 10*time.Minute))
 }
 
-func TestCPUTimerStartsWhenHPAReachesMax(t *testing.T) {
-	w := workload(4, HPA{Exists: true}, hotCPU(500, 0, 800))
-	_, st := Evaluate(config(), t0, w, State{})
-	w.HPA.AtMax = true
-	res, _ := Evaluate(config(), t0.Add(time.Minute), sampleAt(w, t0.Add(time.Minute)), st)
-	wantNoChange(t, res)
+func TestCPUWithoutHPA(t *testing.T) {
+	wantAll(t, atOnce(config(), workload(1, HPA{}, hotCPU(500, 0, 800))), 1, CPU, Size{Request: 1000})
 }
 
-func TestCPUWithoutHPA(t *testing.T) {
-	wantAll(t, run(config(), workload(1, HPA{}, hotCPU(500, 0, 800)), 30*time.Second), 1, CPU, Size{Request: 1000})
+func TestCPUWithinRequestWaits(t *testing.T) {
+	wantAll(t, run(config(), workload(1, HPA{}, hotCPU(500, 0, 450)), 30*time.Second), 1, CPU, Size{Request: 563})
 }
 
 func TestCPUExactlyAtTargetIsNotHot(t *testing.T) {
@@ -147,7 +149,7 @@ func TestCPUExactlyAtTargetIsNotHot(t *testing.T) {
 
 func TestCPUTimerRestartsWhenLoadDips(t *testing.T) {
 	cfg := config()
-	hot, cool := workload(1, HPA{}, hotCPU(500, 0, 800)), workload(1, HPA{}, hotCPU(500, 0, 300))
+	hot, cool := workload(1, HPA{}, hotCPU(500, 0, 450)), workload(1, HPA{}, hotCPU(500, 0, 300))
 	var st State
 	for i, w := range []Workload{hot, cool, hot, hot} {
 		now := t0.Add(time.Duration(i) * 15 * time.Second)
@@ -159,23 +161,23 @@ func TestCPUTimerRestartsWhenLoadDips(t *testing.T) {
 
 // Re-reading one sample is not evidence that the load lasted.
 func TestRepeatedSampleDoesNotAdvanceTimer(t *testing.T) {
-	w := workload(1, HPA{}, hotCPU(500, 0, 800))
+	w := workload(1, HPA{}, hotCPU(500, 0, 450))
 	_, st := Evaluate(config(), t0, w, State{})
 	res, _ := Evaluate(config(), t0.Add(45*time.Second), w, st)
 	wantNoChange(t, res)
 }
 
 func TestCPULimitGrowsWithRequest(t *testing.T) {
-	wantAll(t, run(config(), workload(1, HPA{}, hotCPU(500, 750, 720)), 30*time.Second), 1, CPU, Size{900, 1350})
+	wantAll(t, atOnce(config(), workload(1, HPA{}, hotCPU(500, 750, 720))), 1, CPU, Size{900, 1350})
 }
 
 func TestCPULimitIsClampedToMaxPerPod(t *testing.T) {
 	// The ratio asks for 8000m; the pod maximum is 4000m.
-	wantAll(t, run(config(), workload(1, HPA{}, hotCPU(500, 4000, 800)), 30*time.Second), 1, CPU, Size{1000, 4000})
+	wantAll(t, atOnce(config(), workload(1, HPA{}, hotCPU(500, 4000, 800))), 1, CPU, Size{1000, 4000})
 }
 
 func TestGrowthFactorCap(t *testing.T) {
-	res := run(config(), workload(1, HPA{}, hotCPU(500, 0, 3000)), 30*time.Second)
+	res := atOnce(config(), workload(1, HPA{}, hotCPU(500, 0, 3000)))
 	wantAll(t, res, 1, CPU, Size{Request: 2000})
 	if !hasNote(res, NoteAtCap) {
 		t.Fatalf("want AtCap, got %+v", res.Notes)
@@ -184,7 +186,7 @@ func TestGrowthFactorCap(t *testing.T) {
 
 func TestMaxPerPodCountsAllContainers(t *testing.T) {
 	side := container("side", Size{Request: 1500}, Size{Request: 256 * mi})
-	res := run(config(), workload(1, HPA{}, hotCPU(1500, 0, 3000), side), 30*time.Second)
+	res := atOnce(config(), workload(1, HPA{}, hotCPU(1500, 0, 3000), side))
 	wantAll(t, res, 1, CPU, Size{Request: 2500})
 	if !hasNote(res, NoteAtCap) {
 		t.Fatalf("want AtCap, got %+v", res.Notes)
@@ -260,7 +262,7 @@ func TestStaleMetricsAreIgnored(t *testing.T) {
 func TestPodWithoutMetricsDoesNotDiluteAverage(t *testing.T) {
 	w := workload(4, HPA{Exists: true, AtMax: true}, hotCPU(500, 0, 800))
 	delete(w.Pods[3].Containers[0].Usage, CPU)
-	wantAll(t, run(config(), w, 30*time.Second), 4, CPU, Size{Request: 1000})
+	wantAll(t, atOnce(config(), w), 4, CPU, Size{Request: 1000})
 }
 
 func TestInitializingPodIsLeftOutOfCPU(t *testing.T) {
@@ -314,7 +316,7 @@ func TestBurstableNeverBecomesGuaranteed(t *testing.T) {
 	cfg.MaxGrowthFactor = 100
 	w := workload(1, HPA{}, container("app", Size{2000, 4000}, Size{256 * mi, 256 * mi}))
 	w.Pods[0].Containers[0].Usage[CPU] = 3900
-	wantAll(t, run(cfg, w, 30*time.Second), 1, CPU, Size{3999, 4000})
+	wantAll(t, atOnce(cfg, w), 1, CPU, Size{3999, 4000})
 }
 
 func TestNoManifestRequest(t *testing.T) {

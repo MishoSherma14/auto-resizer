@@ -81,7 +81,7 @@ var _ = Describe("auto-resize-controller", Ordered, func() {
 		Expect(err).NotTo(HaveOccurred())
 		kubectl("rollout", "status", "-n", controllerNamespace, "--timeout=2m",
 			"deployment/auto-resize-controller-controller-manager")
-		kubectl("apply", "-f", "config/samples/autoscale_v1_clusterautoresize.yaml")
+		kubectl("apply", "-f", "test/e2e/policy.yaml")
 		kubectl("apply", "-n", testNamespace, "-f", "test/e2e/testdata")
 	})
 
@@ -126,6 +126,25 @@ var _ = Describe("auto-resize-controller", Ordered, func() {
 		Expect(perPod("memory", identity)).To(Equal(memoryBefore))
 		Expect(kubectl("get", "rs", "-n", testNamespace, "-o", "jsonpath={.items[*].spec.template}")).To(Equal(template))
 		Expect(logs()).NotTo(ContainSubstring("Resize rejected"))
+	})
+
+	It("rescues a container that is OOMKilled at startup", func() {
+		Eventually(func() []string {
+			return perPod("oom", "{.status.containerStatuses[0].ready} {.status.containerStatuses[0].state.running.startedAt}")
+		}).Should(And(HaveLen(1), HaveEach(HavePrefix("true "))))
+		Consistently(func() []string { return perPod("oom", "{.status.containerStatuses[0].ready}") }, "20s").Should(each("true"))
+		Expect(perPod("oom", specResources)).NotTo(each(`{"cpu":"50m","memory":"40Mi"}{"memory":"40Mi"}`))
+		Expect(logs()).To(MatchRegexp(`"msg":"Resized".*"pod":"oom-.*"cause":"OOMKilled"`))
+	})
+
+	It("raises maxReplicas once every pod is at its CPU cap", func() {
+		hpaMax := func() string {
+			return kubectl("get", "hpa", "cpu", "-n", testNamespace, "-o", "jsonpath={.spec.maxReplicas}")
+		}
+		Expect(hpaMax()).To(Equal("4"))
+		kubectl("patch", "clusterautoresize", "default", "--type=merge", "-p", `{"spec":{"maxReplicasFactor":2}}`)
+		Eventually(hpaMax).Should(Equal("5"))
+		Eventually(func() []string { return perPod("cpu", identity) }).Should(HaveLen(5))
 	})
 
 	It("shrinks back to the manifest, not below, when the load is gone", func() {

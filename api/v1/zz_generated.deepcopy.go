@@ -97,10 +97,20 @@ func (in *ClusterAutoResizeSpec) DeepCopyInto(out *ClusterAutoResizeSpec) {
 		**out = **in
 	}
 	in.MaxPerPod.DeepCopyInto(&out.MaxPerPod)
+	if in.MaxReplicasFactor != nil {
+		in, out := &in.MaxReplicasFactor, &out.MaxReplicasFactor
+		*out = new(int32)
+		**out = **in
+	}
 	if in.Optimize != nil {
 		in, out := &in.Optimize, &out.Optimize
 		*out = new(Optimize)
 		(*in).DeepCopyInto(*out)
+	}
+	if in.IncludeNamespaces != nil {
+		in, out := &in.IncludeNamespaces, &out.IncludeNamespaces
+		*out = make([]string, len(*in))
+		copy(*out, *in)
 	}
 	if in.ExcludeNamespaces != nil {
 		in, out := &in.ExcludeNamespaces, &out.ExcludeNamespaces

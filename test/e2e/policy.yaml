@@ -1,0 +1,19 @@
+apiVersion: autoscale.example.io/v1
+kind: ClusterAutoResize
+metadata:
+  name: default
+spec:
+  mode: DryRun
+  targetUtilization: 80
+  scaleUpAfter: 30s
+  scaleDownAfter: 30m
+  maxPerPod: {cpu: "4", memory: 8Gi}
+  maxGrowthFactor: 4
+  maxReplicasFactor: 1
+  optimize:
+    enabled: true
+    window: 24h
+    minimum:
+      cpu: 10m
+      memory: 32Mi
+  excludeNamespaces: [kube-system]

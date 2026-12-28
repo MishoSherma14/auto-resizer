@@ -38,12 +38,13 @@ import (
 	"example.io/auto-resize-controller/internal/decision"
 )
 
-// interval is the time between two evaluations of the cluster.
-const interval = 15 * time.Second
+// interval is the time between two evaluations of the cluster. It is shorter than the
+// usual metrics resolution, so that a new sample or an OOM kill is acted on quickly.
+const interval = 5 * time.Second
 
 // ClusterAutoResizeReconciler evaluates every ReplicaSet in the cluster on a fixed
-// interval while the policy object exists. It changes only running pods, through the
-// pods/resize subresource.
+// interval while the policy object exists. It resizes running pods through the pods/resize
+// subresource and, as a last resort, raises an HPA's maxReplicas.
 //
 // Timers live in memory. After a restart or a leader change they start over, which
 // delays a resize but never causes one.
@@ -72,7 +73,7 @@ type changeKey struct {
 
 // +kubebuilder:rbac:groups=autoscale.example.io,resources=clusterautoresizes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
-// +kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch
+// +kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods/resize,verbs=patch
 // +kubebuilder:rbac:groups=metrics.k8s.io,resources=pods,verbs=get;list
@@ -141,7 +142,7 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 		metricsByPod[client.ObjectKeyFromObject(&metrics.Items[i])] = &metrics.Items[i]
 	}
 	hpaByTarget := indexHPAs(hpas.Items)
-	excluded := sets.New(spec.ExcludeNamespaces...).Insert(metav1.NamespaceSystem)
+	managed := namespaceFilter(spec)
 
 	now := time.Now()
 	if r.Now != nil {
@@ -151,10 +152,11 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 	r.workloads = map[types.UID]*tracked{}
 	for i := range replicaSets.Items {
 		rs := &replicaSets.Items[i]
-		if excluded.Has(rs.Namespace) || optedOut(rs) {
+		if !managed(rs.Namespace) || systemCritical(rs) || optedOut(rs) {
 			continue
 		}
-		w := decision.Workload{HPA: hpaFor(rs, hpaByTarget)}
+		hpa := hpaFor(rs, hpaByTarget)
+		w := decision.Workload{HPA: hpa.HPA}
 		live := map[string]*corev1.Pod{}
 		for _, pod := range podsByOwner[rs.UID] {
 			if resizable(pod) {
@@ -176,13 +178,40 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 
 		log := logf.FromContext(ctx).WithValues("namespace", rs.Namespace, "replicaSet", rs.Name)
 		t.reportNotes(log, result.Notes)
-		if spec.Mode == autoscalev1.ModeResize {
+		if result.HPA != "" {
+			r.scale(logf.IntoContext(ctx, log), hpa, result.HPA, spec.Mode == autoscalev1.ModeDryRun)
+		}
+		if spec.Mode != autoscalev1.ModeDryRun {
 			r.resize(logf.IntoContext(ctx, log), live, result.Changes)
 		} else {
 			t.reportDryRun(log, result.Changes)
 		}
 	}
 	return nil
+}
+
+// scale changes the HPA's maxReplicas, or only its annotations for HPARelease.
+func (r *ClusterAutoResizeReconciler) scale(
+	ctx context.Context, hpa scaler, action decision.HPAAction, dryRun bool,
+) {
+	log := logf.FromContext(ctx).WithValues("hpa", hpa.object.Name, "action", action)
+	patch, target, err := hpaPatch(hpa, action)
+	log = log.WithValues("maxReplicasFrom", hpa.MaxReplicas, "maxReplicasTo", target)
+	if dryRun {
+		log.Info("DryRun: would change HPA")
+		return
+	}
+	if err == nil {
+		object := &autoscalingv2.HorizontalPodAutoscaler{
+			ObjectMeta: metav1.ObjectMeta{Namespace: hpa.object.Namespace, Name: hpa.object.Name},
+		}
+		err = r.Patch(ctx, object, client.RawPatch(types.MergePatchType, patch))
+	}
+	if err != nil {
+		log.Error(err, "HPA change rejected")
+		return
+	}
+	log.Info("Changed HPA")
 }
 
 // resize sends one patch per pod and resource, so that a rejected memory change does
@@ -258,12 +287,14 @@ func (t *tracked) reportNotes(log logr.Logger, notes []decision.Note) {
 }
 
 var noteText = map[decision.NoteCode]string{
-	decision.NoteAtCap:         "Workload needs more than maxPerPod or maxGrowthFactor allows",
-	decision.NoteNoBase:        "Container is not managed: its manifest has no request for this resource",
-	decision.NoteRestartPolicy: "Container is not resized: its resizePolicy would restart it",
-	decision.NoteResizePending: "Node has no room for the resize",
-	decision.NotePinnedLimit:   "Container is not optimized: its manifest sets the limit equal to the request",
-	decision.NoteNoMetrics:     "No fresh metrics, workload is left alone",
+	decision.NoteAtCap:               "Workload needs more than maxPerPod or maxGrowthFactor allows",
+	decision.NoteNoBase:              "Container is not managed: its manifest has no request for this resource",
+	decision.NoteRestartPolicy:       "Container is not resized: its resizePolicy would restart it",
+	decision.NoteResizePending:       "Node has no room for the resize",
+	decision.NoteReplicasAtCap:       "Every pod is at its CPU cap and maxReplicasFactor allows no more replicas",
+	decision.NoteHPAChangedElsewhere: "maxReplicas was changed by someone else after the controller raised it",
+	decision.NotePinnedLimit:         "Container is not optimized: its manifest sets the limit equal to the request",
+	decision.NoteNoMetrics:           "No fresh metrics, workload is left alone",
 }
 
 func (t *tracked) reportDryRun(log logr.Logger, changes []decision.Change) {
@@ -282,6 +313,9 @@ func describe(c decision.Change) []any {
 		"usage", format(c.Resource, c.Usage),
 		"requestFrom", format(c.Resource, c.From.Request), "requestTo", format(c.Resource, c.To.Request),
 		"limitFrom", format(c.Resource, c.From.Limit), "limitTo", format(c.Resource, c.To.Limit),
+	}
+	if c.OOMKilled {
+		out = append(out, "cause", "OOMKilled")
 	}
 	if c.Goal > 0 {
 		out = append(out, "requestGoal", format(c.Resource, c.Goal))

@@ -155,7 +155,7 @@ func TestOptimizedPodGrowsBackUnderLoad(t *testing.T) {
 	w := own(workload(1, HPA{}, oversized()))
 	simulate(optimizing(), w, 48*time.Hour, nil)
 	w.Pods[0].Containers[0].Usage[CPU] = 800
-	for _, c := range run(optimizing(), *w, 30*time.Second).Changes {
+	for _, c := range atOnce(optimizing(), *w).Changes {
 		if c.Resource == CPU && c.To == (Size{1000, 2000}) {
 			return
 		}
@@ -164,7 +164,7 @@ func TestOptimizedPodGrowsBackUnderLoad(t *testing.T) {
 }
 
 func TestWithoutTimersKeepsHistory(t *testing.T) {
-	_, st := Evaluate(optimizing(), t0, workload(1, HPA{}, hotCPU(500, 0, 800)), State{})
+	_, st := Evaluate(optimizing(), t0, workload(1, HPA{}, hotCPU(500, 0, 450)), State{})
 	kept := st.WithoutTimers()
 	if len(st.since) == 0 || len(kept.since) != 0 || len(kept.peaks) == 0 {
 		t.Fatalf("got %+v", kept)

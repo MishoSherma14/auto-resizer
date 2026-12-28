@@ -48,6 +48,14 @@ const (
 	// the window sits a fifth below the target: at a target of 80, peak x 1.5.
 	optimizeHeadroomPercent = 120
 
+	// oomGrowPercent is the size after an OOM kill, in percent of the size before.
+	oomGrowPercent = 150
+	// oomRecent is how old an OOM kill may be and still be answered. It outlasts the
+	// longest crash-loop back-off, five minutes.
+	oomRecent = 10 * time.Minute
+	// oomMemory is how long memory does not shrink after an OOM kill.
+	oomMemory = 24 * time.Hour
+
 	mebibyte = 1 << 20
 )
 
@@ -63,6 +71,9 @@ type Config struct {
 	OptimizeWindow time.Duration
 	// OptimizeMinimum is the least a request may be lowered to.
 	OptimizeMinimum map[Resource]int64
+	// MaxReplicasFactor caps an HPA's maxReplicas at this multiple of its original
+	// value. At 1 or less the HPA is left alone.
+	MaxReplicasFactor int64
 	// MaxSampleAge is the age after which a metrics sample is ignored.
 	MaxSampleAge time.Duration
 }
@@ -84,6 +95,8 @@ type Container struct {
 	Usage map[Resource]int64
 	// RestartOnResize marks resources whose resizePolicy restarts the container.
 	RestartOnResize map[Resource]bool
+	// OOMKilledAt is when the container was last killed for lack of memory, if ever.
+	OOMKilledAt time.Time
 }
 
 // Pod is one running pod of a workload.
@@ -107,7 +120,25 @@ type HPA struct {
 	AtMax  bool
 	// TargetUtilization is the lowest utilization target per resource, if it has one.
 	TargetUtilization map[Resource]int64
+	// CurrentReplicas and MaxReplicas are the HPA's present values. OriginalMax is what
+	// MaxReplicas was before the controller raised it, or MaxReplicas itself.
+	CurrentReplicas, MaxReplicas, OriginalMax int64
+	// ChangedElsewhere means that someone else, such as a GitOps tool, has set
+	// MaxReplicas since the controller raised it.
+	ChangedElsewhere bool
 }
+
+// HPAAction is what to do with the workload's HPA.
+type HPAAction string
+
+const (
+	// HPARaise raises maxReplicas by one.
+	HPARaise HPAAction = "Raise"
+	// HPARestore sets maxReplicas back to its original value.
+	HPARestore HPAAction = "Restore"
+	// HPARelease accepts the value set by someone else as the new original.
+	HPARelease HPAAction = "Release"
+)
 
 // Workload is one ReplicaSet with its running pods.
 type Workload struct {
@@ -125,6 +156,8 @@ type Change struct {
 	Usage int64
 	// Goal is the request that repeated shrink steps lead to. Zero when growing.
 	Goal int64
+	// OOMKilled means that the change answers an OOM kill, not a metric.
+	OOMKilled bool
 }
 
 // Grows reports whether the change is an increase.
@@ -142,6 +175,10 @@ const (
 	NoteRestartPolicy NoteCode = "ResizeWouldRestart"
 	// NoteResizePending: the node has no room for the previous resize.
 	NoteResizePending NoteCode = "ResizePending"
+	// NoteReplicasAtCap: every pod is at its cap and maxReplicas may not grow further.
+	NoteReplicasAtCap NoteCode = "ReplicasAtCap"
+	// NoteHPAChangedElsewhere: maxReplicas was raised, then set by someone else.
+	NoteHPAChangedElsewhere NoteCode = "HPAChangedElsewhere"
 	// NotePinnedLimit: the manifest sets limit == request, so lowering the request
 	// below it would also lower the limit. Such containers are not optimized.
 	NotePinnedLimit NoteCode = "LimitEqualsRequest"
@@ -165,6 +202,10 @@ type State struct {
 	since map[string]time.Time
 	// peaks is the usage history of the busiest pod, per container and resource.
 	peaks map[usageKey]history
+	// oomHandled holds the last OOM kill already answered, per pod and container.
+	oomHandled map[string]time.Time
+	// oomLast holds the last OOM kill per container name, whichever the pod.
+	oomLast map[string]time.Time
 }
 
 type usageKey struct {
@@ -173,12 +214,17 @@ type usageKey struct {
 }
 
 // WithoutTimers keeps the usage history but restarts every timer.
-func (s State) WithoutTimers() State { return State{peaks: s.peaks} }
+func (s State) WithoutTimers() State {
+	s.since = nil
+	return s
+}
 
 // Result is the outcome of one evaluation.
 type Result struct {
 	Changes []Change
 	Notes   []Note
+	// HPA is empty when the HPA is to be left alone.
+	HPA HPAAction
 }
 
 type evaluation struct {
@@ -190,14 +236,23 @@ type evaluation struct {
 	changes []Change
 	notes   []Note
 	noted   map[Note]bool
+	action  HPAAction
+	// answered marks containers whose memory was already raised for an OOM kill.
+	answered map[string]bool
+	// cappedSince is the sample time of the evidence that CPU is short although every
+	// pod is at its cap. Zero when that is not so.
+	cappedSince time.Time
 }
 
 // Evaluate applies the rules to one workload. It does not modify its arguments;
 // pass the returned State to the next evaluation of the same workload.
 func Evaluate(cfg Config, now time.Time, w Workload, prev State) (Result, State) {
 	e := &evaluation{
-		cfg: cfg, now: now, hpa: w.HPA, prev: prev, noted: map[Note]bool{},
-		next: State{since: map[string]time.Time{}, peaks: map[usageKey]history{}},
+		cfg: cfg, now: now, hpa: w.HPA, prev: prev, noted: map[Note]bool{}, answered: map[string]bool{},
+		next: State{
+			since: map[string]time.Time{}, peaks: map[usageKey]history{},
+			oomHandled: map[string]time.Time{}, oomLast: maps.Clone(prev.oomLast),
+		},
 	}
 
 	pods := clonePods(w.Pods)
@@ -215,6 +270,12 @@ func Evaluate(cfg Config, now time.Time, w Workload, prev State) (Result, State)
 		e.note(Note{Code: NoteNoMetrics})
 	}
 
+	// First, and for pods without metrics too: a crash-looping container has none.
+	for i := range pods {
+		for j := range pods[i].Containers {
+			e.oomKill(&pods[i], &pods[i].Containers[j])
+		}
+	}
 	e.recordUsage(fresh)
 	for _, name := range containerNames(fresh) {
 		e.cpu(pods, fresh, name)
@@ -224,7 +285,8 @@ func Evaluate(cfg Config, now time.Time, w Workload, prev State) (Result, State)
 			e.memory(p, &p.Containers[i])
 		}
 	}
-	return Result{Changes: e.changes, Notes: e.notes}, e.next
+	e.replicas(pods)
+	return Result{Changes: e.changes, Notes: e.notes, HPA: e.action}, e.next
 }
 
 func (e *evaluation) cpu(all []Pod, fresh []*Pod, name string) {
@@ -259,14 +321,22 @@ func (e *evaluation) cpu(all []Pod, fresh []*Pod, name string) {
 		if e.hpa.Exists && !e.hpa.AtMax {
 			return // The HPA still has replicas to add.
 		}
-		if !e.heldFor("cpu/up/"+name, sampled, e.cfg.ScaleUpAfter) {
+		// Waiting makes sense only while the pods still cope. With the HPA exhausted, or
+		// usage beyond the request, a liveness probe may fail before the wait is over.
+		urgent := e.hpa.Exists || usage >= request
+		if !urgent && !e.heldFor("cpu/up/"+name, sampled, e.cfg.ScaleUpAfter) {
 			return
 		}
 		want := mulDivCeil(usage, 100, count*e.cfg.TargetUtilization)
+		capped := true
 		for _, p := range fresh {
 			if c := p.container(name); c != nil {
+				capped = capped && c.Current[CPU].Request >= min(want, e.ceiling(p, c, CPU))
 				e.grow(p, c, CPU, want, want, usage/count)
 			}
+		}
+		if capped {
+			e.cappedSince = sampled
 		}
 
 	case below(usage, request, ScaleDownUtilization) || e.oversized(fresh, name):
@@ -287,6 +357,9 @@ func (e *evaluation) cpu(all []Pod, fresh []*Pod, name string) {
 
 func (e *evaluation) memory(p *Pod, c *Container) {
 	used, ok := c.Usage[Memory]
+	if e.answered[p.Name+"/"+c.Name] {
+		return
+	}
 	if !e.managed(c, Memory) || !ok {
 		return
 	}
@@ -296,12 +369,107 @@ func (e *evaluation) memory(p *Pod, c *Container) {
 		need := mulDivCeil(used, 100, e.cfg.TargetUtilization)
 		e.grow(p, c, Memory, need, max(need, mulDivCeil(request, memoryGrowPercent, 100)), used)
 
+	case !e.next.oomLast[c.Name].IsZero() && e.now.Sub(e.next.oomLast[c.Name]) < oomMemory:
+		// Usage between spikes says nothing about the spike that killed the container.
 	case below(used, request, ScaleDownUtilization) && request > e.floor(p, c, Memory),
 		e.aboveGoal(p, c, Memory):
 		if e.heldFor("memory/down/"+p.Name+"/"+c.Name, p.SampleTime, e.cfg.ScaleDownAfter) {
 			e.shrink(p, c, Memory, used)
 		}
 	}
+}
+
+// oomKill raises request and limit by half when the container was just killed for lack
+// of memory. Metrics often miss such a spike, and restarting at the same size would end
+// the same way.
+func (e *evaluation) oomKill(p *Pod, c *Container) {
+	key := p.Name + "/" + c.Name
+	if c.OOMKilledAt.IsZero() || e.now.Sub(c.OOMKilledAt) > oomRecent {
+		return
+	}
+	if e.next.oomLast == nil {
+		e.next.oomLast = map[string]time.Time{}
+	}
+	if c.OOMKilledAt.After(e.next.oomLast[c.Name]) {
+		e.next.oomLast[c.Name] = c.OOMKilledAt
+	}
+	if e.prev.oomHandled[key].Equal(c.OOMKilledAt) {
+		e.next.oomHandled[key] = c.OOMKilledAt
+		return
+	}
+	if p.ResizePending {
+		return // Still unanswered; try again once the node has applied the last resize.
+	}
+	e.next.oomHandled[key] = c.OOMKilledAt
+	if !e.managed(c, Memory) {
+		return
+	}
+	size, base := c.Current[Memory], c.Base[Memory]
+	want := mulDivCeil(size.Request, oomGrowPercent, 100)
+	if size.Limit > 0 && base.Limit > 0 {
+		// The limit is what was hit, so size the request for a limit half as large again.
+		limit := mulDivCeil(size.Limit, oomGrowPercent, 100)
+		want = max(size.Request+1, mulDivCeil(limit, base.Request, base.Limit))
+	}
+	before := len(e.changes)
+	e.grow(p, c, Memory, want, want, max(size.Limit, size.Request))
+	if len(e.changes) > before {
+		e.changes[before].OOMKilled = true
+		e.answered[key] = true
+	}
+}
+
+// replicas is the last resort: once every pod is at its CPU cap and the HPA at its
+// maximum, the maximum grows one replica at a time. It returns to the original when the
+// extra replicas are no longer used.
+func (e *evaluation) replicas(pods []Pod) {
+	h := e.hpa
+	if !h.Exists || e.cfg.MaxReplicasFactor <= 1 {
+		return
+	}
+	switch {
+	case h.ChangedElsewhere:
+		// Waiting keeps this from becoming a tug-of-war with a GitOps tool.
+		e.note(Note{Code: NoteHPAChangedElsewhere})
+		if e.heldFor("hpa/release", e.now, e.cfg.ScaleDownAfter) {
+			e.action = HPARelease
+		}
+
+	case !e.cappedSince.IsZero() && h.AtMax:
+		if h.MaxReplicas >= h.OriginalMax*e.cfg.MaxReplicasFactor {
+			e.note(Note{Code: NoteReplicasAtCap})
+			return
+		}
+		// The previous replica has to be running and past its startup first.
+		if int64(len(pods)) < h.CurrentReplicas {
+			return
+		}
+		for i := range pods {
+			if pods[i].Initializing {
+				return
+			}
+		}
+		if e.heldFor("hpa/raise", e.cappedSince, e.cfg.ScaleUpAfter) {
+			e.action = HPARaise
+		}
+
+	case h.MaxReplicas > h.OriginalMax && h.CurrentReplicas <= h.OriginalMax:
+		if e.heldFor("hpa/restore", e.now, e.cfg.ScaleDownAfter) {
+			e.action = HPARestore
+		}
+	}
+}
+
+// ceiling is the most the container's request may be, given the caps and what the
+// pod's other containers have.
+func (e *evaluation) ceiling(p *Pod, c *Container, r Resource) int64 {
+	budget := e.cfg.MaxPerPod[r]
+	for i := range p.Containers {
+		if o := &p.Containers[i]; o.Name != c.Name {
+			budget -= o.Current[r].Request
+		}
+	}
+	return min(budget, mulDivCeil(c.Base[r].Request, e.cfg.MaxGrowthFactor, 1))
 }
 
 // managed reports whether the rules can apply to the container's resource.
@@ -325,16 +493,14 @@ func (e *evaluation) grow(p *Pod, c *Container, r Resource, need, want, usage in
 		return
 	}
 
-	budget := e.cfg.MaxPerPod[r]
-	limitBudget := budget
+	limitBudget := e.cfg.MaxPerPod[r]
 	for i := range p.Containers {
 		if o := &p.Containers[i]; o.Name != c.Name {
 			size := o.Current[r]
-			budget -= size.Request
 			limitBudget -= max(size.Request, size.Limit)
 		}
 	}
-	ceiling := min(budget, mulDivCeil(base.Request, e.cfg.MaxGrowthFactor, 1))
+	ceiling := e.ceiling(p, c, r)
 	if need > ceiling {
 		e.note(Note{Code: NoteAtCap, Pod: p.Name, Container: c.Name, Resource: r})
 	}

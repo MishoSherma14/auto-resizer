@@ -25,8 +25,8 @@ affinity: {}
 policy:
   create: true
   spec:
-    # DryRun only logs what would be done. Set to Resize to act.
-    mode: DryRun
+    # Resize acts on its own. DryRun only logs what would be done.
+    mode: Resize
     targetUtilization: 80
     scaleUpAfter: 30s
     scaleDownAfter: 30m
@@ -34,6 +34,9 @@ policy:
       cpu: "4"
       memory: 8Gi
     maxGrowthFactor: 4
+    # Raises an HPA's maxReplicas up to this multiple once every pod is at its CPU cap.
+    # 1 leaves HPAs alone.
+    maxReplicasFactor: 2
     # Lowers requests below the manifest when the highest usage of the window shows that
     # a workload was given too much. Limits are left alone.
     optimize:
@@ -42,5 +45,7 @@ policy:
       minimum:
         cpu: 10m
         memory: 32Mi
+    # When not empty, only these namespaces are managed.
+    includeNamespaces: []
     excludeNamespaces:
     - kube-system

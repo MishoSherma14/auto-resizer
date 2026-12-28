@@ -22,7 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// Mode selects whether decisions are applied.
+// Mode selects whether decisions are applied. The controller acts on its own by default.
 // +kubebuilder:validation:Enum=DryRun;Resize
 type Mode string
 
@@ -72,8 +72,8 @@ type Optimize struct {
 
 // ClusterAutoResizeSpec is the cluster-wide resize policy.
 type ClusterAutoResizeSpec struct {
-	// mode is DryRun (log only) or Resize.
-	// +kubebuilder:default=DryRun
+	// mode is Resize, or DryRun to only log what would be done.
+	// +kubebuilder:default=Resize
 	// +optional
 	Mode Mode `json:"mode,omitempty"`
 
@@ -84,7 +84,8 @@ type ClusterAutoResizeSpec struct {
 	// +optional
 	TargetUtilization int32 `json:"targetUtilization,omitempty"`
 
-	// scaleUpAfter is how long CPU must stay above the target. Memory grows at once.
+	// scaleUpAfter is how long CPU must stay above the target while the pods still cope.
+	// CPU beyond the request, CPU with the HPA at its maximum, and memory do not wait.
 	// +kubebuilder:default="30s"
 	// +optional
 	ScaleUpAfter *metav1.Duration `json:"scaleUpAfter,omitempty"`
@@ -104,11 +105,26 @@ type ClusterAutoResizeSpec struct {
 	// +required
 	MaxGrowthFactor int32 `json:"maxGrowthFactor"`
 
+	// maxReplicasFactor lets the controller raise an HPA's maxReplicas, one at a time and
+	// up to this multiple of its original value, once every pod is at its CPU cap.
+	// 1 leaves HPAs alone.
+	// +kubebuilder:default=2
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10
+	// +optional
+	MaxReplicasFactor *int32 `json:"maxReplicasFactor,omitempty"`
+
 	// optimize lowers oversized requests below the manifest. Off when omitted.
 	// +optional
 	Optimize *Optimize `json:"optimize,omitempty"`
 
-	// excludeNamespaces are never touched. kube-system is always excluded.
+	// includeNamespaces, when not empty, are the only namespaces that are managed.
+	// +listType=set
+	// +optional
+	IncludeNamespaces []string `json:"includeNamespaces,omitempty"`
+
+	// excludeNamespaces are never touched. kube-system, kube-public and kube-node-lease
+	// are always excluded, and so are pods with a system-*-critical priority class.
 	// +listType=set
 	// +optional
 	ExcludeNamespaces []string `json:"excludeNamespaces,omitempty"`

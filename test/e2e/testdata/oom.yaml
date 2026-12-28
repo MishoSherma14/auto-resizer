@@ -1,0 +1,19 @@
+# Needs more memory than its limit within a moment of starting, so metrics never show it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oom
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: oom}}
+  template:
+    metadata: {labels: {app: oom}}
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+      - name: app
+        image: busybox:1.37
+        command: [awk, 'BEGIN { s = "x"; while (length(s) < 33000000) s = s s; system("sleep 1000000") }']
+        resources:
+          requests: {cpu: 50m, memory: 40Mi}
+          limits: {memory: 40Mi}

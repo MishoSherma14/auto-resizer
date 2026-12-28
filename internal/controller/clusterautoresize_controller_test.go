@@ -110,9 +110,9 @@ var _ = Describe("ClusterAutoResize controller", func() {
 	// createWorkload creates a ReplicaSet of the Deployment "web" with running pods.
 	// envtest has no controllers and no kubelet, so both are played by hand.
 	createWorkload := func(replicas int, annotations map[string]string, usage corev1.ResourceList) {
-		labels := map[string]string{"app": deploymentName}
+		labels := map[string]string{"name": deploymentName}
 		spec := corev1.PodSpec{Containers: []corev1.Container{{
-			Name: containerName, Image: "app",
+			Name: containerName, Image: containerName,
 			Resources: corev1.ResourceRequirements{
 				Requests: resources("500m", "256Mi"), Limits: resources("1", "512Mi"),
 			},
@@ -202,9 +202,7 @@ var _ = Describe("ClusterAutoResize controller", func() {
 		createPolicy(autoscalev1.ModeResize)
 		createWorkload(4, nil, resources("800m", "100Mi"))
 		createHPA(4)
-		reconcileFor(15 * time.Second)
-		expectSize("500m", "1", "256Mi", "512Mi")
-		reconcileFor(15 * time.Second)
+		reconcileFor(0)
 		expectSize("1", "2", "256Mi", "512Mi")
 
 		var after appsv1.ReplicaSet
@@ -228,8 +226,8 @@ var _ = Describe("ClusterAutoResize controller", func() {
 		expectSize("500m", "1", "320Mi", "640Mi")
 	})
 
-	It("changes nothing in the default mode", func() {
-		createPolicy("")
+	It("changes nothing in DryRun", func() {
+		createPolicy(autoscalev1.ModeDryRun)
 		createWorkload(1, nil, resources("900m", "250Mi"))
 		reconcileFor(2 * time.Minute)
 		expectSize("500m", "1", "256Mi", "512Mi")
@@ -244,7 +242,7 @@ var _ = Describe("ClusterAutoResize controller", func() {
 
 	It("restarts timers when metrics.k8s.io was unavailable", func() {
 		createPolicy(autoscalev1.ModeResize)
-		createWorkload(1, nil, resources("800m", "100Mi"))
+		createWorkload(1, nil, resources("450m", "100Mi"))
 		reconcileFor(0)
 		metrics.err = fmt.Errorf("unavailable")
 		now = now.Add(interval)
@@ -253,6 +251,65 @@ var _ = Describe("ClusterAutoResize controller", func() {
 		now = now.Add(interval)
 		reconcileFor(0)
 		expectSize("500m", "1", "256Mi", "512Mi")
+	})
+
+	It("acts by default", func() {
+		createPolicy("")
+		createWorkload(1, nil, resources("800m", "100Mi"))
+		reconcileFor(0)
+		expectSize("1", "2", "256Mi", "512Mi")
+	})
+
+	It("raises memory after an OOM kill without waiting for metrics", func() {
+		createPolicy(autoscalev1.ModeResize)
+		createWorkload(1, nil, nil)
+		metrics.usage = nil
+		var pod corev1.Pod
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "web-1-0"}, &pod)).To(Succeed())
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name: containerName, Image: containerName, ImageID: containerName, RestartCount: 1,
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				Reason: "OOMKilled", ExitCode: 137, FinishedAt: metav1.NewTime(now.Add(-time.Second)),
+			}},
+		}}
+		Expect(k8sClient.Status().Update(ctx, &pod)).To(Succeed())
+		reconcileFor(time.Minute)
+		expectSize("500m", "1", "384Mi", "768Mi")
+	})
+
+	It("raises and restores maxReplicas of the HPA", func() {
+		createPolicy(autoscalev1.ModeResize)
+		createWorkload(4, nil, resources("5", "100Mi")) // Far beyond the 4x cap of 2 CPUs.
+		createHPA(4)
+		hpa := func() *autoscalingv2.HorizontalPodAutoscaler {
+			var h autoscalingv2.HorizontalPodAutoscaler
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "web"}, &h)).To(Succeed())
+			return &h
+		}
+		reconcileFor(20 * time.Second)
+		expectSize("2", "4", "256Mi", "512Mi")
+		Expect(hpa().Spec.MaxReplicas).To(BeEquivalentTo(4))
+		reconcileFor(20 * time.Second)
+		Expect(hpa().Spec.MaxReplicas).To(BeEquivalentTo(5))
+		Expect(hpa().Annotations).To(HaveKeyWithValue(originalMaxAnnotation, "4"))
+
+		for name := range metrics.usage {
+			metrics.usage[name] = resources("1", "100Mi")
+		}
+		reconcileFor(31 * time.Minute)
+		Expect(hpa().Spec.MaxReplicas).To(BeEquivalentTo(4))
+		Expect(hpa().Annotations).NotTo(HaveKey(originalMaxAnnotation))
+	})
+
+	It("leaves system-critical workloads and unlisted namespaces alone", func() {
+		all := namespaceFilter(autoscalev1.ClusterAutoResizeSpec{})
+		Expect(all("shop")).To(BeTrue())
+		Expect([]bool{all("kube-system"), all("kube-public"), all("kube-node-lease")}).To(HaveEach(false))
+		some := namespaceFilter(autoscalev1.ClusterAutoResizeSpec{IncludeNamespaces: []string{"shop", "kube-system"}})
+		Expect([]bool{some("shop"), some("other"), some("kube-system")}).To(Equal([]bool{true, false, false}))
+		calico := &appsv1.ReplicaSet{}
+		calico.Spec.Template.Spec.PriorityClassName = "system-cluster-critical"
+		Expect(systemCritical(calico)).To(BeTrue())
 	})
 
 	It("accepts only a policy named default", func() {

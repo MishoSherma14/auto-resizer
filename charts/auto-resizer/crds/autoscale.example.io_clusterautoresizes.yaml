@@ -46,8 +46,16 @@ spec:
             description: spec defines the desired state of ClusterAutoResize
             properties:
               excludeNamespaces:
-                description: excludeNamespaces are never touched. kube-system is always
-                  excluded.
+                description: |-
+                  excludeNamespaces are never touched. kube-system, kube-public and kube-node-lease
+                  are always excluded, and so are pods with a system-*-critical priority class.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              includeNamespaces:
+                description: includeNamespaces, when not empty, are the only namespaces
+                  that are managed.
                 items:
                   type: string
                 type: array
@@ -78,9 +86,19 @@ spec:
                 - cpu
                 - memory
                 type: object
+              maxReplicasFactor:
+                default: 2
+                description: |-
+                  maxReplicasFactor lets the controller raise an HPA's maxReplicas, one at a time and
+                  up to this multiple of its original value, once every pod is at its CPU cap.
+                  1 leaves HPAs alone.
+                format: int32
+                maximum: 10
+                minimum: 1
+                type: integer
               mode:
-                default: DryRun
-                description: mode is DryRun (log only) or Resize.
+                default: Resize
+                description: mode is Resize, or DryRun to only log what would be done.
                 enum:
                 - DryRun
                 - Resize
@@ -127,8 +145,9 @@ spec:
                 type: string
               scaleUpAfter:
                 default: 30s
-                description: scaleUpAfter is how long CPU must stay above the target.
-                  Memory grows at once.
+                description: |-
+                  scaleUpAfter is how long CPU must stay above the target while the pods still cope.
+                  CPU beyond the request, CPU with the HPA at its maximum, and memory do not wait.
                 type: string
               targetUtilization:
                 default: 80
