@@ -1,47 +1,47 @@
 # auto-resize-controller
 
-Kubernetes controller, რომელიც გაშვებულ პოდებს CPU/RAM-ს ადგილზე, გადატვირთვის გარეშე უცვლის `pods/resize` subresource-ით. Deployment, ReplicaSet და HPA ხელუხლებელია. VPA და Prometheus საჭირო არ არის.
+A Kubernetes controller that changes the CPU and memory of running pods in place, without restarting them, through the `pods/resize` subresource. Deployments, ReplicaSets and HPAs are never modified. It needs neither VPA nor Prometheus.
 
-**სტატუსი: ეტაპი 1 (MVP).** Webhook (ეტაპი 2), eviction და Slack (ეტაპი 3) ჯერ არ არის.
+**Status: stage 1 (MVP).** The webhook (stage 2) and eviction and Slack notifications (stage 3) do not exist yet.
 
-## მოთხოვნები
+## Requirements
 
-- Kubernetes 1.33+ (in-place resize). 1.33-ზე RAM limit-ის შემცირებას API უარყოფს: ზრდა მუშაობს, შემცირების ცდა კი ლოგში შეცდომად ჩანს.
+- Kubernetes 1.33+ (in-place resize). On 1.33 the API rejects lowering a memory limit: growth works, while attempts to shrink show up as errors in the log.
 - metrics-server.
 
-## წესები
+## Rules
 
-პროცენტი პოდის მიმდინარე request-იდან ითვლება. შეფასება ყოველ 15 წამში ხდება.
+Utilization is a percentage of the pod's current request. The cluster is evaluated every 15 seconds.
 
-| პირობა | მოქმედება |
+| Condition | Action |
 |---|---|
-| CPU > 80%, HPA max-ზე დაბლაა | არაფერი |
-| CPU > 80% 30 წამი, HPA max-ზეა ან CPU-ს HPA არ არის | request = საშუალო მოხმარება / 0.8, workload-ის ყველა პოდზე |
-| RAM > 80% | მხოლოდ ამ პოდს, დაუყოვნებლად: მოხმარება / 0.8, მაგრამ მინიმუმ +25% |
-| < 40% 30 წუთი | −20%, შემდეგ ახალი 30 წუთი. მანიფესტზე დაბლა არასდროს |
-| მეტრიკა არ არის ან 2 წუთზე ძველია | არაფერი, ტაიმერი თავიდან იწყება |
+| CPU > 80%, HPA below its maximum | Nothing, the HPA scales out |
+| CPU > 80% for 30 seconds, HPA at its maximum or no CPU-based HPA | request = average usage / 0.8, on every pod of the workload |
+| Memory > 80% | That pod only, immediately: usage / 0.8, but at least +25% |
+| < 40% for 30 minutes | −20%, then another 30 minutes. Never below the manifest |
+| Metrics missing or older than 2 minutes | Nothing, and the timer starts over |
 
-- Limit request-თან ერთად იზრდება მანიფესტის პროპორციით, `maxPerPod`-მდე. თუ მანიფესტის limit უკვე მეტია, არ მცირდება.
-- QoS კლასი არ იცვლება: Burstable პოდის request limit-ს ბოლომდე ვერ უტოლდება.
-- 30 წამი და 30 წუთი მეტრიკის ნიმუშების დროით ითვლება, ერთი ნიმუშის ორჯერ წაკითხვა მტკიცებულება არ არის. metrics-server-ის `--metric-resolution=60s`-ზე CPU-ს რეაქცია დაახლოებით 60 წამია, 15s-ზე 30.
-- ტაიმერები მეხსიერებაშია. Restart ან leader-ის ცვლა მათ თავიდან იწყებს.
+- Limits grow with requests in the manifest's proportion, up to `maxPerPod`. A limit that is already higher is not reduced.
+- The QoS class never changes: a Burstable pod's requests stop just short of its limits.
+- The 30 seconds and 30 minutes are measured in metric sample time, so reading one sample twice is not evidence. With metrics-server at `--metric-resolution=60s` the CPU reaction takes about 60 seconds; at `15s` it takes about 30.
+- Timers are kept in memory. A restart or a leader change starts them over.
 
-## რა არ იმართება
+## What is not managed
 
-ლოგში მიზეზი ერთხელ იწერება:
+The reason is logged once:
 
-- `NoManifestRequest`: კონტეინერს მანიფესტში request (და limit) არ აქვს. აქვე შედის webhook-ით ჩასმული sidecar-ები და LimitRange-ით მიღებული მნიშვნელობები.
-- `ResizeWouldRestart`: `resizePolicy: RestartContainer`.
-- `ResizePending`: ნოდზე ადგილი არ არის. პოდი აღარ იზრდება, სანამ წინა resize არ შესრულდება.
-- `AtCap`: `maxPerPod` ან `maxGrowthFactor` ამოიწურა.
+- `NoManifestRequest`: the container has no request (or limit) in the manifest. This includes sidecars injected by webhooks and values that come from a LimitRange.
+- `ResizeWouldRestart`: the container has `resizePolicy: RestartContainer`.
+- `ResizePending`: the node has no room. The pod does not grow further until the previous resize is applied.
+- `AtCap`: `maxPerPod` or `maxGrowthFactor` is exhausted.
 
-ასევე გამოტოვებულია `kube-system` (ყოველთვის), pod-level resources-ის მქონე პოდები, StatefulSet და DaemonSet.
+Also skipped: `kube-system` (always), pods with pod-level resources, StatefulSets and DaemonSets.
 
-Workload-ის გამორთვა: Deployment-ზე annotation `autoscale.example.io/enabled: "false"`. უკან ჩასართავად მნიშვნელობა `"true"`-ზე შეცვალეთ. წაშლა საკმარისი არ არის, რადგან Deployment controller ReplicaSet-იდან annotation-ს არ შლის.
+To opt a workload out, annotate its Deployment with `autoscale.example.io/enabled: "false"`. To opt back in, change the value to `"true"`. Removing the annotation is not enough, because the Deployment controller does not remove it from the ReplicaSet.
 
-## გაშვება
+## Running
 
-ჯერ მხოლოდ test კლასტერზე:
+Start on a test cluster only:
 
 ```bash
 make docker-build docker-push IMG=<registry>/auto-resize-controller:<tag>
@@ -55,14 +55,14 @@ make deploy IMG=<registry>/auto-resize-controller:<tag>
 kubectl apply -f config/samples/autoscale_v1_clusterautoresize.yaml
 ```
 
-ნაგულისხმევი რეჟიმი `DryRun`-ია და მხოლოდ ლოგავს. ნამდვილი resize: `spec.mode: Resize`.
+The default mode is `DryRun`, which only logs. For real resizes set `spec.mode: Resize`.
 
 ```bash
 kubectl logs -n auto-resize-controller-system -l control-plane=controller-manager -f
 ```
 
-## დეველოპმენტი
+## Development
 
-- `internal/decision`: წესები, სუფთა პაკეტი Kubernetes client-ის გარეშე.
-- `internal/controller`: კლასტერის წაკითხვა და patch.
-- `make test`: unit + envtest. `make test-e2e`: kind + metrics-server.
+- `internal/decision`: the rules, a pure package without a Kubernetes client.
+- `internal/controller`: reads the cluster and sends the patches.
+- `make test`: unit and envtest tests. `make test-e2e`: kind with metrics-server.
