@@ -44,6 +44,10 @@ const (
 	// climbs steadily would be resized by a sliver on every tick.
 	memoryGrowPercent = 125
 
+	// optimizeHeadroomPercent sizes an optimized request so that the highest usage of
+	// the window sits a fifth below the target: at a target of 80, peak x 1.5.
+	optimizeHeadroomPercent = 120
+
 	mebibyte = 1 << 20
 )
 
@@ -54,6 +58,11 @@ type Config struct {
 	ScaleDownAfter    time.Duration
 	MaxPerPod         map[Resource]int64
 	MaxGrowthFactor   int64
+	// OptimizeWindow is how much usage history is needed before a request may drop
+	// below the manifest. Zero turns that off.
+	OptimizeWindow time.Duration
+	// OptimizeMinimum is the least a request may be lowered to.
+	OptimizeMinimum map[Resource]int64
 	// MaxSampleAge is the age after which a metrics sample is ignored.
 	MaxSampleAge time.Duration
 }
@@ -91,10 +100,13 @@ type Pod struct {
 	Containers    []Container
 }
 
-// HPA is the state of the HPA that scales the workload on CPU, if there is one.
+// HPA is the state of the HPA that scales the workload.
 type HPA struct {
+	// Exists is true only if the HPA scales on CPU.
 	Exists bool
 	AtMax  bool
+	// TargetUtilization is the lowest utilization target per resource, if it has one.
+	TargetUtilization map[Resource]int64
 }
 
 // Workload is one ReplicaSet with its running pods.
@@ -111,6 +123,8 @@ type Change struct {
 	From, To  Size
 	// Usage is the consumption that led to the change.
 	Usage int64
+	// Goal is the request that repeated shrink steps lead to. Zero when growing.
+	Goal int64
 }
 
 // Grows reports whether the change is an increase.
@@ -128,6 +142,9 @@ const (
 	NoteRestartPolicy NoteCode = "ResizeWouldRestart"
 	// NoteResizePending: the node has no room for the previous resize.
 	NoteResizePending NoteCode = "ResizePending"
+	// NotePinnedLimit: the manifest sets limit == request, so lowering the request
+	// below it would also lower the limit. Such containers are not optimized.
+	NotePinnedLimit NoteCode = "LimitEqualsRequest"
 	// NoteNoMetrics: no pod of the workload has fresh metrics.
 	NoteNoMetrics NoteCode = "NoFreshMetrics"
 )
@@ -141,9 +158,22 @@ type Note struct {
 	Resource  Resource
 }
 
-// State remembers since when each condition has held, in sample time. A condition
-// that is not confirmed on an evaluation is dropped, which restarts its timer.
-type State map[string]time.Time
+// State is what one evaluation of a workload hands to the next.
+type State struct {
+	// since holds when each condition became true, in sample time. A condition that is
+	// not confirmed on an evaluation is dropped, which restarts its timer.
+	since map[string]time.Time
+	// peaks is the usage history of the busiest pod, per container and resource.
+	peaks map[usageKey]history
+}
+
+type usageKey struct {
+	container string
+	resource  Resource
+}
+
+// WithoutTimers keeps the usage history but restarts every timer.
+func (s State) WithoutTimers() State { return State{peaks: s.peaks} }
 
 // Result is the outcome of one evaluation.
 type Result struct {
@@ -153,6 +183,8 @@ type Result struct {
 
 type evaluation struct {
 	cfg     Config
+	now     time.Time
+	hpa     HPA
 	prev    State
 	next    State
 	changes []Change
@@ -163,7 +195,10 @@ type evaluation struct {
 // Evaluate applies the rules to one workload. It does not modify its arguments;
 // pass the returned State to the next evaluation of the same workload.
 func Evaluate(cfg Config, now time.Time, w Workload, prev State) (Result, State) {
-	e := &evaluation{cfg: cfg, prev: prev, next: State{}, noted: map[Note]bool{}}
+	e := &evaluation{
+		cfg: cfg, now: now, hpa: w.HPA, prev: prev, noted: map[Note]bool{},
+		next: State{since: map[string]time.Time{}, peaks: map[usageKey]history{}},
+	}
 
 	pods := clonePods(w.Pods)
 	var fresh []*Pod
@@ -180,8 +215,9 @@ func Evaluate(cfg Config, now time.Time, w Workload, prev State) (Result, State)
 		e.note(Note{Code: NoteNoMetrics})
 	}
 
+	e.recordUsage(fresh)
 	for _, name := range containerNames(fresh) {
-		e.cpu(w.HPA, pods, fresh, name)
+		e.cpu(pods, fresh, name)
 	}
 	for _, p := range fresh {
 		for i := range p.Containers {
@@ -191,7 +227,7 @@ func Evaluate(cfg Config, now time.Time, w Workload, prev State) (Result, State)
 	return Result{Changes: e.changes, Notes: e.notes}, e.next
 }
 
-func (e *evaluation) cpu(hpa HPA, all []Pod, fresh []*Pod, name string) {
+func (e *evaluation) cpu(all []Pod, fresh []*Pod, name string) {
 	var usage, request, peak, count int64
 	var sampled time.Time
 	for _, p := range fresh {
@@ -220,7 +256,7 @@ func (e *evaluation) cpu(hpa HPA, all []Pod, fresh []*Pod, name string) {
 
 	switch {
 	case above(usage, request, e.cfg.TargetUtilization):
-		if hpa.Exists && !hpa.AtMax {
+		if e.hpa.Exists && !e.hpa.AtMax {
 			return // The HPA still has replicas to add.
 		}
 		if !e.heldFor("cpu/up/"+name, sampled, e.cfg.ScaleUpAfter) {
@@ -233,9 +269,9 @@ func (e *evaluation) cpu(hpa HPA, all []Pod, fresh []*Pod, name string) {
 			}
 		}
 
-	case below(usage, request, ScaleDownUtilization):
+	case below(usage, request, ScaleDownUtilization) || e.oversized(fresh, name):
 		// Shrinking needs the full picture: a pod without metrics may be the busy one.
-		if int(count) != len(all) || !e.aboveBase(fresh, name) {
+		if int(count) != len(all) || !e.aboveFloor(fresh, name) {
 			return
 		}
 		if !e.heldFor("cpu/down/"+name, sampled, e.cfg.ScaleDownAfter) {
@@ -260,7 +296,8 @@ func (e *evaluation) memory(p *Pod, c *Container) {
 		need := mulDivCeil(used, 100, e.cfg.TargetUtilization)
 		e.grow(p, c, Memory, need, max(need, mulDivCeil(request, memoryGrowPercent, 100)), used)
 
-	case below(used, request, ScaleDownUtilization) && request > c.Base[Memory].Request:
+	case below(used, request, ScaleDownUtilization) && request > e.floor(p, c, Memory),
+		e.aboveGoal(p, c, Memory):
 		if e.heldFor("memory/down/"+p.Name+"/"+c.Name, p.SampleTime, e.cfg.ScaleDownAfter) {
 			e.shrink(p, c, Memory, used)
 		}
@@ -317,14 +354,78 @@ func (e *evaluation) grow(p *Pod, c *Container, r Resource, need, want, usage in
 	e.apply(p, c, r, to, usage)
 }
 
-// shrink takes one step down, never below the manifest or what usage needs.
+// recordUsage adds the busiest pod's usage to the history of every container.
+func (e *evaluation) recordUsage(fresh []*Pod) {
+	if e.cfg.OptimizeWindow <= 0 {
+		return
+	}
+	for k, h := range e.prev.peaks {
+		e.next.peaks[k] = h.prune(e.now, e.cfg.OptimizeWindow)
+	}
+	for _, p := range fresh {
+		for i := range p.Containers {
+			c := &p.Containers[i]
+			for r, used := range c.Usage {
+				if r == CPU && p.Initializing {
+					continue
+				}
+				k := usageKey{c.Name, r}
+				e.next.peaks[k] = e.next.peaks[k].add(p.SampleTime, used, e.cfg.OptimizeWindow)
+			}
+		}
+	}
+}
+
+// floor is the lowest request a container may shrink to. It is the manifest's, until a
+// full window of history shows that the container needs less.
+func (e *evaluation) floor(p *Pod, c *Container, r Resource) int64 {
+	base := c.Base[r]
+	if e.cfg.OptimizeWindow <= 0 || c.RestartOnResize[r] {
+		return base.Request
+	}
+	if p.Guaranteed || limitEqualsRequest(base, c.Current[r]) {
+		e.note(Note{Code: NotePinnedLimit, Container: c.Name, Resource: r})
+		return base.Request
+	}
+	peak, known := e.next.peaks[usageKey{c.Name, r}].peak(e.now, e.cfg.OptimizeWindow)
+	if !known {
+		return base.Request
+	}
+	// A smaller request raises the utilization the HPA sees. The peak has to stay
+	// clear of its target, or saving on requests would only add replicas.
+	target := e.cfg.TargetUtilization
+	if t := e.hpa.TargetUtilization[r]; t > 0 {
+		target = min(target, t)
+	}
+	goal := roundUp(mulDivCeil(peak, optimizeHeadroomPercent, target), r)
+	return min(base.Request, max(goal, e.cfg.OptimizeMinimum[r]))
+}
+
+// aboveGoal reports whether history shows that the request is too large, however busy
+// the pod is right now. The 10% margin avoids chasing small moves of the peak.
+func (e *evaluation) aboveGoal(p *Pod, c *Container, r Resource) bool {
+	floor := e.floor(p, c, r)
+	return floor < c.Base[r].Request && above(c.Current[r].Request, floor, 110)
+}
+
+func (e *evaluation) oversized(pods []*Pod, name string) bool {
+	for _, p := range pods {
+		if c := p.container(name); c != nil && e.aboveGoal(p, c, CPU) {
+			return true
+		}
+	}
+	return false
+}
+
+// shrink takes one step down, never below the floor or what usage needs.
 func (e *evaluation) shrink(p *Pod, c *Container, r Resource, usage int64) {
 	from, base := c.Current[r], c.Base[r]
 	if c.RestartOnResize[r] {
 		return
 	}
+	floor := e.floor(p, c, r)
 	to := Size{Request: max(
-		base.Request,
+		floor,
 		roundUp(mulDivCeil(from.Request, shrinkPercent, 100), r),
 		roundUp(mulDivCeil(usage, 100, e.cfg.TargetUtilization), r),
 	)}
@@ -336,9 +437,16 @@ func (e *evaluation) shrink(p *Pod, c *Container, r Resource, usage int64) {
 	case limitEqualsRequest(base, from):
 		to.Limit = to.Request
 	default:
-		to.Limit = max(min(limitFor(to.Request, base, from, r), from.Limit), to.Request)
+		// Below the manifest only the request drops. It is what reserves node capacity;
+		// lowering the limit too would save nothing and risk throttling or an OOM kill.
+		scaled := limitFor(max(to.Request, base.Request), base, from, r)
+		to.Limit = max(min(scaled, from.Limit), to.Request)
 	}
+	before := len(e.changes)
 	e.apply(p, c, r, to, usage)
+	if len(e.changes) > before {
+		e.changes[before].Goal = floor
+	}
 }
 
 // apply records the change and updates the working copy, so that later decisions
@@ -368,20 +476,20 @@ func (e *evaluation) apply(p *Pod, c *Container, r Resource, to Size, usage int6
 // heldFor tracks a condition that is true now and reports whether it has been true
 // for d. The timer restarts once it has fired.
 func (e *evaluation) heldFor(key string, sampled time.Time, d time.Duration) bool {
-	since, ok := e.prev[key]
+	since, ok := e.prev.since[key]
 	if !ok {
 		since = sampled
 	}
 	if sampled.Sub(since) >= d {
 		return true
 	}
-	e.next[key] = since
+	e.next.since[key] = since
 	return false
 }
 
-func (e *evaluation) aboveBase(pods []*Pod, name string) bool {
+func (e *evaluation) aboveFloor(pods []*Pod, name string) bool {
 	for _, p := range pods {
-		if c := p.container(name); c != nil && c.Current[CPU].Request > c.Base[CPU].Request {
+		if c := p.container(name); c != nil && c.Current[CPU].Request > e.floor(p, c, CPU) {
 			return true
 		}
 	}

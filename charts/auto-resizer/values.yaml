@@ -34,5 +34,13 @@ policy:
       cpu: "4"
       memory: 8Gi
     maxGrowthFactor: 4
+    # Lowers requests below the manifest when the highest usage of the window shows that
+    # a workload was given too much. Limits are left alone.
+    optimize:
+      enabled: true
+      window: 24h
+      minimum:
+        cpu: 10m
+        memory: 32Mi
     excludeNamespaces:
     - kube-system

@@ -1,0 +1,19 @@
+# Does nothing, so its requests are far too large.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oversized
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: oversized}}
+  template:
+    metadata: {labels: {app: oversized}}
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+      - name: app
+        image: busybox:1.37
+        command: [sleep, "1000000"]
+        resources:
+          requests: {cpu: 100m, memory: 100Mi}
+          limits: {cpu: 200m, memory: 200Mi}

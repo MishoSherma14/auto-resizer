@@ -85,6 +85,41 @@ spec:
                 - DryRun
                 - Resize
                 type: string
+              optimize:
+                description: optimize lowers oversized requests below the manifest.
+                  Off when omitted.
+                properties:
+                  enabled:
+                    description: enabled turns optimization on.
+                    type: boolean
+                  minimum:
+                    default: {}
+                    description: minimum is the least a request may be lowered to.
+                    properties:
+                      cpu:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        default: 10m
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      memory:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        default: 32Mi
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                    type: object
+                  window:
+                    default: 24h
+                    description: |-
+                      window is how much uninterrupted usage history is needed first. The highest usage
+                      in it decides the size, so it should cover a full load cycle.
+                    type: string
+                required:
+                - enabled
+                type: object
               scaleDownAfter:
                 default: 30m
                 description: scaleDownAfter is how long usage must stay below 40%

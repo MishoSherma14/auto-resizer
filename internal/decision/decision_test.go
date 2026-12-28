@@ -131,7 +131,7 @@ func TestCPUBelowHPAMaxIsLeftToHPA(t *testing.T) {
 
 func TestCPUTimerStartsWhenHPAReachesMax(t *testing.T) {
 	w := workload(4, HPA{Exists: true}, hotCPU(500, 0, 800))
-	_, st := Evaluate(config(), t0, w, nil)
+	_, st := Evaluate(config(), t0, w, State{})
 	w.HPA.AtMax = true
 	res, _ := Evaluate(config(), t0.Add(time.Minute), sampleAt(w, t0.Add(time.Minute)), st)
 	wantNoChange(t, res)
@@ -160,7 +160,7 @@ func TestCPUTimerRestartsWhenLoadDips(t *testing.T) {
 // Re-reading one sample is not evidence that the load lasted.
 func TestRepeatedSampleDoesNotAdvanceTimer(t *testing.T) {
 	w := workload(1, HPA{}, hotCPU(500, 0, 800))
-	_, st := Evaluate(config(), t0, w, nil)
+	_, st := Evaluate(config(), t0, w, State{})
 	res, _ := Evaluate(config(), t0.Add(45*time.Second), w, st)
 	wantNoChange(t, res)
 }
@@ -207,14 +207,14 @@ func hotMemory(request, limit, usage int64) Container {
 
 func TestMemoryGrowsAtOnceEvenBelowHPAMax(t *testing.T) {
 	w := workload(2, HPA{Exists: true}, hotMemory(1000*mi, 1000*mi, 900*mi))
-	res, _ := Evaluate(config(), t0, w, nil)
+	res, _ := Evaluate(config(), t0, w, State{})
 	wantAll(t, res, 2, Memory, Size{1250 * mi, 1250 * mi})
 }
 
 func TestMemoryIsDecidedPerPod(t *testing.T) {
 	w := workload(3, HPA{}, hotMemory(1000*mi, 0, 500*mi))
 	w.Pods[1].Containers[0].Usage[Memory] = 1600 * mi
-	res, _ := Evaluate(config(), t0, w, nil)
+	res, _ := Evaluate(config(), t0, w, State{})
 	wantAll(t, res, 1, Memory, Size{Request: 2000 * mi})
 	if res.Changes[0].Pod != "p1" {
 		t.Fatalf("wrong pod: %+v", res.Changes[0])
@@ -250,7 +250,7 @@ func TestMissingMetricsAreNotZero(t *testing.T) {
 
 func TestStaleMetricsAreIgnored(t *testing.T) {
 	w := workload(1, HPA{}, hotMemory(1000*mi, 0, 900*mi))
-	res, _ := Evaluate(config(), t0.Add(3*time.Minute), w, nil)
+	res, _ := Evaluate(config(), t0.Add(3*time.Minute), w, State{})
 	wantNoChange(t, res)
 	if !hasNote(res, NoteNoMetrics) {
 		t.Fatalf("want NoFreshMetrics, got %+v", res.Notes)
@@ -329,7 +329,7 @@ func TestNoManifestRequest(t *testing.T) {
 func TestRestartPolicyIsNotTriggered(t *testing.T) {
 	c := hotMemory(1000*mi, 0, 900*mi)
 	c.RestartOnResize = map[Resource]bool{Memory: true}
-	res, _ := Evaluate(config(), t0, workload(1, HPA{}, c), nil)
+	res, _ := Evaluate(config(), t0, workload(1, HPA{}, c), State{})
 	wantNoChange(t, res)
 	if !hasNote(res, NoteRestartPolicy) {
 		t.Fatalf("want ResizeWouldRestart, got %+v", res.Notes)
@@ -339,7 +339,7 @@ func TestRestartPolicyIsNotTriggered(t *testing.T) {
 func TestPendingResizeIsNotGrownFurther(t *testing.T) {
 	w := workload(1, HPA{}, hotMemory(1000*mi, 0, 900*mi))
 	w.Pods[0].ResizePending = true
-	res, _ := Evaluate(config(), t0, w, nil)
+	res, _ := Evaluate(config(), t0, w, State{})
 	wantNoChange(t, res)
 	if !hasNote(res, NoteResizePending) {
 		t.Fatalf("want ResizePending, got %+v", res.Notes)
@@ -348,7 +348,7 @@ func TestPendingResizeIsNotGrownFurther(t *testing.T) {
 
 func TestEvaluateDoesNotModifyInput(t *testing.T) {
 	w := workload(1, HPA{}, hotMemory(1000*mi, 0, 900*mi))
-	Evaluate(config(), t0, w, nil)
+	Evaluate(config(), t0, w, State{})
 	if got := w.Pods[0].Containers[0].Current[Memory].Request; got != 1000*mi {
 		t.Fatalf("input modified: %d", got)
 	}

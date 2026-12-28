@@ -64,6 +64,19 @@ func policyConfig(spec autoscalev1.ClusterAutoResizeSpec) (decision.Config, erro
 	if spec.ScaleDownAfter != nil {
 		cfg.ScaleDownAfter = spec.ScaleDownAfter.Duration
 	}
+	if o := spec.Optimize; o != nil && o.Enabled {
+		cfg.OptimizeWindow = 24 * time.Hour
+		if o.Window != nil {
+			cfg.OptimizeWindow = o.Window.Duration
+		}
+		cfg.OptimizeMinimum = map[decision.Resource]int64{
+			decision.CPU:    max(o.Minimum.CPU.MilliValue(), 1),
+			decision.Memory: max(o.Minimum.Memory.Value(), 1<<20),
+		}
+		if cfg.OptimizeWindow < time.Minute {
+			return cfg, fmt.Errorf("optimize.window must be at least 1m")
+		}
+	}
 	switch {
 	case cfg.MaxPerPod[decision.CPU] <= 0 || cfg.MaxPerPod[decision.Memory] <= 0:
 		return cfg, fmt.Errorf("maxPerPod.cpu and maxPerPod.memory must be positive")
@@ -90,19 +103,41 @@ func optedOut(rs *appsv1.ReplicaSet) bool {
 
 type targetKey struct{ namespace, kind, name string }
 
-// cpuHPAs indexes the HPAs that scale on CPU by their target. An HPA without a CPU
-// metric will not react to CPU load, so it is treated as absent.
-func cpuHPAs(hpas []autoscalingv2.HorizontalPodAutoscaler) map[targetKey]decision.HPA {
+// indexHPAs indexes the HPAs by their target. An HPA without a CPU metric will not
+// react to CPU load, so for the CPU rule it does not exist.
+func indexHPAs(hpas []autoscalingv2.HorizontalPodAutoscaler) map[targetKey]decision.HPA {
 	out := map[targetKey]decision.HPA{}
 	for i := range hpas {
 		h := &hpas[i]
-		if !scalesOnCPU(h) {
-			continue
-		}
 		ref := h.Spec.ScaleTargetRef
 		out[targetKey{h.Namespace, ref.Kind, ref.Name}] = decision.HPA{
-			Exists: true,
-			AtMax:  h.Status.CurrentReplicas >= h.Spec.MaxReplicas,
+			Exists:            scalesOnCPU(h),
+			AtMax:             h.Status.CurrentReplicas >= h.Spec.MaxReplicas,
+			TargetUtilization: utilizationTargets(h),
+		}
+	}
+	return out
+}
+
+// utilizationTargets returns the lowest target per resource. Only utilization targets
+// depend on the request, and so on what the controller does.
+func utilizationTargets(h *autoscalingv2.HorizontalPodAutoscaler) map[decision.Resource]int64 {
+	out := map[decision.Resource]int64{}
+	add := func(name corev1.ResourceName, target autoscalingv2.MetricTarget) {
+		if target.AverageUtilization == nil {
+			return
+		}
+		r, t := decision.Resource(name), int64(*target.AverageUtilization)
+		if old, ok := out[r]; !ok || t < old {
+			out[r] = t
+		}
+	}
+	for _, m := range h.Spec.Metrics {
+		if m.Resource != nil {
+			add(m.Resource.Name, m.Resource.Target)
+		}
+		if m.ContainerResource != nil {
+			add(m.ContainerResource.Name, m.ContainerResource.Target)
 		}
 	}
 	return out

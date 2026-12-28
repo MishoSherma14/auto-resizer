@@ -137,4 +137,14 @@ var _ = Describe("auto-resize-controller", Ordered, func() {
 		Consistently(func() []string { return perPod("memory", specResources) }, "40s").Should(each(manifest))
 		Expect(perPod("memory", identity)).To(Equal(before))
 	})
+
+	It("lowers oversized requests below the manifest and keeps the limits", func() {
+		before := perPod("oversized", identity)
+		kubectl("patch", "clusterautoresize", "default", "--type=merge", "-p",
+			`{"spec":{"mode":"Resize","scaleDownAfter":"15s","optimize":{"enabled":true,"window":"2m"}}}`)
+		Eventually(func() []string { return perPod("oversized", statusResources) }).
+			Should(each(`{"cpu":"64m","memory":"64Mi"}{"cpu":"200m","memory":"200Mi"}`))
+		Expect(perPod("oversized", identity)).To(Equal(before))
+		Expect(logs()).NotTo(ContainSubstring("Resize rejected"))
+	})
 })

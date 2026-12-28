@@ -52,6 +52,9 @@ The chart creates one cluster-wide `ClusterAutoResize` object named `default` fr
 | `scaleDownAfter` | `30m` | How long usage must stay below 40% before each shrink step |
 | `maxPerPod` | `cpu: 4`, `memory: 8Gi` | The most one pod may get, summed over its containers |
 | `maxGrowthFactor` | `4` | The most a request may grow, as a multiple of its manifest value |
+| `optimize.enabled` | `true` | Lower oversized requests below the manifest. Off if `optimize` is omitted from an object you create yourself |
+| `optimize.window` | `24h` | Usage history needed first. Its highest usage decides the size |
+| `optimize.minimum` | `cpu: 10m`, `memory: 32Mi` | The least a request may be lowered to |
 | `excludeNamespaces` | `[kube-system]` | Namespaces that are never touched |
 
 `maxPerPod` and `maxGrowthFactor` are required when you create the object yourself. The image, replicas, resources and scheduling settings are in [values.yaml](charts/auto-resizer/values.yaml).
@@ -65,7 +68,7 @@ Utilization is a percentage of the pod's current request. The cluster is evaluat
 | CPU > 80%, HPA below its maximum | Nothing, the HPA scales out |
 | CPU > 80% for 30 seconds, HPA at its maximum or no CPU-based HPA | request = average usage / 0.8, on every pod of the workload |
 | Memory > 80% | That pod only, immediately: usage / 0.8, but at least +25% |
-| < 40% for 30 minutes | −20%, then another 30 minutes. Never below the manifest |
+| < 40% for 30 minutes | −20%, then another 30 minutes. Not below the manifest, unless optimization shows less is enough |
 | Metrics missing or older than 2 minutes | Nothing, and the timer starts over |
 
 - Limits grow with requests in the manifest's proportion, up to `maxPerPod`. A limit that is already higher is not reduced.
@@ -74,6 +77,23 @@ Utilization is a percentage of the pod's current request. The cluster is evaluat
 - Timers are kept in memory. A restart or a leader change starts them over.
 
 Example: 4 pods with a 500m request each use 800m while the HPA is at its maximum of 4. After 30 seconds every pod gets a 1000m request, and the HPA stays at 4.
+
+## Optimization
+
+When a manifest asks for too much, the controller lowers the request below it, based on what the workload really used:
+
+1. It records the highest usage of the busiest pod over the last 24 hours (`optimize.window`).
+2. The goal is `peak / target × 1.2`. With a target of 80% that is the peak plus 50%. If the HPA has a lower target, that one is used, so that a smaller request does not cause extra replicas.
+3. While the request is more than 10% above the goal, it drops by 20% every 30 minutes.
+
+Example: a 1000m request whose peak is 100m goes down in steps to about 150m.
+
+- Only requests go below the manifest. They are what reserves node capacity. Limits stay, so this causes neither throttling nor OOM kills by itself.
+- Under load the request grows again by the normal rules.
+- The history must be uninterrupted and is kept in memory per ReplicaSet. A controller restart, a leader change, or a new rollout of the workload starts it over.
+- Load that comes less often than the window, such as a weekly job, is not seen. Use a longer window, for example `168h`.
+- Containers whose limit equals the request, including all Guaranteed pods, are not optimized (`LimitEqualsRequest`), because their limit would have to drop too.
+- Changing `optimize.enabled` to `false` does not raise requests that were already lowered. Recreating the pods does.
 
 ## What is not managed
 

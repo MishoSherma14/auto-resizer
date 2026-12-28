@@ -101,7 +101,10 @@ func (r *ClusterAutoResizeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	}
 	if err := r.evaluateCluster(ctx, policy.Spec, cfg); err != nil {
 		// A gap breaks the "continuously above" evidence, so all timers start over.
-		r.workloads = nil
+		// The usage history stays; it accounts for gaps itself.
+		for _, t := range r.workloads {
+			t.state = t.state.WithoutTimers()
+		}
 		log.Error(err, "Evaluation failed, nothing was changed")
 	}
 	return ctrl.Result{RequeueAfter: interval}, nil
@@ -137,7 +140,7 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 	for i := range metrics.Items {
 		metricsByPod[client.ObjectKeyFromObject(&metrics.Items[i])] = &metrics.Items[i]
 	}
-	hpaByTarget := cpuHPAs(hpas.Items)
+	hpaByTarget := indexHPAs(hpas.Items)
 	excluded := sets.New(spec.ExcludeNamespaces...).Insert(metav1.NamespaceSystem)
 
 	now := time.Now()
@@ -259,6 +262,7 @@ var noteText = map[decision.NoteCode]string{
 	decision.NoteNoBase:        "Container is not managed: its manifest has no request for this resource",
 	decision.NoteRestartPolicy: "Container is not resized: its resizePolicy would restart it",
 	decision.NoteResizePending: "Node has no room for the resize",
+	decision.NotePinnedLimit:   "Container is not optimized: its manifest sets the limit equal to the request",
 	decision.NoteNoMetrics:     "No fresh metrics, workload is left alone",
 }
 
@@ -273,12 +277,16 @@ func (t *tracked) reportDryRun(log logr.Logger, changes []decision.Change) {
 }
 
 func describe(c decision.Change) []any {
-	return []any{
+	out := []any{
 		"pod", c.Pod, "container", c.Container, "resource", c.Resource,
 		"usage", format(c.Resource, c.Usage),
 		"requestFrom", format(c.Resource, c.From.Request), "requestTo", format(c.Resource, c.To.Request),
 		"limitFrom", format(c.Resource, c.From.Limit), "limitTo", format(c.Resource, c.To.Limit),
 	}
+	if c.Goal > 0 {
+		out = append(out, "requestGoal", format(c.Resource, c.Goal))
+	}
+	return out
 }
 
 func format(r decision.Resource, v int64) string {

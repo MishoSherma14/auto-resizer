@@ -41,6 +41,35 @@ type PodMaximum struct {
 	Memory resource.Quantity `json:"memory"`
 }
 
+// ContainerMinimum is the least a container's request may be lowered to.
+type ContainerMinimum struct {
+	// +kubebuilder:default="10m"
+	// +optional
+	CPU resource.Quantity `json:"cpu,omitempty"`
+	// +kubebuilder:default="32Mi"
+	// +optional
+	Memory resource.Quantity `json:"memory,omitempty"`
+}
+
+// Optimize controls lowering requests below the manifest when usage shows that a
+// workload was given too much. Limits are left alone.
+type Optimize struct {
+	// enabled turns optimization on.
+	// +required
+	Enabled bool `json:"enabled"`
+
+	// window is how much uninterrupted usage history is needed first. The highest usage
+	// in it decides the size, so it should cover a full load cycle.
+	// +kubebuilder:default="24h"
+	// +optional
+	Window *metav1.Duration `json:"window,omitempty"`
+
+	// minimum is the least a request may be lowered to.
+	// +kubebuilder:default={}
+	// +optional
+	Minimum ContainerMinimum `json:"minimum,omitempty"`
+}
+
 // ClusterAutoResizeSpec is the cluster-wide resize policy.
 type ClusterAutoResizeSpec struct {
 	// mode is DryRun (log only) or Resize.
@@ -74,6 +103,10 @@ type ClusterAutoResizeSpec struct {
 	// +kubebuilder:validation:Maximum=100
 	// +required
 	MaxGrowthFactor int32 `json:"maxGrowthFactor"`
+
+	// optimize lowers oversized requests below the manifest. Off when omitted.
+	// +optional
+	Optimize *Optimize `json:"optimize,omitempty"`
 
 	// excludeNamespaces are never touched. kube-system is always excluded.
 	// +listType=set

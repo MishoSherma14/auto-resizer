@@ -9,4 +9,10 @@ spec:
   scaleDownAfter: 30m
   maxPerPod: {cpu: "4", memory: 8Gi}
   maxGrowthFactor: 4
+  optimize:
+    enabled: true
+    window: 24h
+    minimum:
+      cpu: 10m
+      memory: 32Mi
   excludeNamespaces: [kube-system]
