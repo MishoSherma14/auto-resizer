@@ -1,0 +1,140 @@
+//go:build e2e
+
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package e2e
+
+import (
+	"os/exec"
+	"strings"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	"example.io/auto-resize-controller/test/utils"
+)
+
+const (
+	controllerNamespace = "auto-resize-controller-system"
+	testNamespace       = "resize-e2e"
+	controllerLogs      = "-l=control-plane=controller-manager"
+)
+
+func kubectl(args ...string) string {
+	GinkgoHelper()
+	out, err := utils.Run(exec.Command("kubectl", args...))
+	Expect(err).NotTo(HaveOccurred())
+	return strings.TrimSpace(out)
+}
+
+func setMode(mode string) {
+	GinkgoHelper()
+	kubectl("patch", "clusterautoresize", "default", "--type=merge", "-p", `{"spec":{"mode":"`+mode+`"}}`)
+}
+
+// perPod returns one line per pod of the app, rendered with the jsonpath fields.
+func perPod(app, fields string) []string {
+	GinkgoHelper()
+	out := kubectl("get", "pods", "-n", testNamespace, "-l", "app="+app, "--sort-by=.metadata.name",
+		"-o", "jsonpath={range .items[*]}"+fields+"{\"\\n\"}{end}")
+	return utils.GetNonEmptyLines(out)
+}
+
+func logs() string {
+	GinkgoHelper()
+	return kubectl("logs", "-n", controllerNamespace, controllerLogs, "--tail=-1")
+}
+
+func each(value string) OmegaMatcher {
+	return And(Not(BeEmpty()), HaveEach(value))
+}
+
+const (
+	specResources = "{.spec.containers[0].resources.requests}{.spec.containers[0].resources.limits}"
+	// statusResources is what the kubelet has really applied.
+	statusResources = "{.status.containerStatuses[0].resources.requests}{.status.containerStatuses[0].resources.limits}"
+	identity        = "{.metadata.uid} {.status.containerStatuses[0].restartCount}"
+)
+
+var _ = Describe("auto-resize-controller", Ordered, func() {
+	SetDefaultEventuallyTimeout(5 * time.Minute)
+	SetDefaultEventuallyPollingInterval(2 * time.Second)
+
+	BeforeAll(func() {
+		kubectl("create", "namespace", testNamespace)
+		_, err := utils.Run(exec.Command("make", "deploy", "IMG="+managerImage))
+		Expect(err).NotTo(HaveOccurred())
+		kubectl("rollout", "status", "-n", controllerNamespace, "--timeout=2m",
+			"deployment/auto-resize-controller-controller-manager")
+		kubectl("apply", "-f", "config/samples/autoscale_v1_clusterautoresize.yaml")
+		kubectl("apply", "-n", testNamespace, "-f", "test/e2e/testdata")
+	})
+
+	AfterEach(func() {
+		if CurrentSpecReport().Failed() {
+			GinkgoWriter.Println(logs())
+			GinkgoWriter.Println(kubectl("get", "pods,hpa", "-A", "-o", "wide"))
+		}
+	})
+
+	AfterAll(func() {
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "namespace", testNamespace, "--wait=false"))
+		_, _ = utils.Run(exec.Command("make", "undeploy", "ignore-not-found=true"))
+	})
+
+	It("only logs in DryRun", func() {
+		Eventually(logs).Should(And(
+			MatchRegexp(`DryRun: would resize.*"pod":"cpu-`),
+			MatchRegexp(`DryRun: would resize.*"pod":"memory-`),
+		))
+		Expect(perPod("cpu", specResources)).To(each(`{"cpu":"50m","memory":"32Mi"}{"cpu":"100m","memory":"64Mi"}`))
+		Expect(perPod("memory", specResources)).To(each(`{"cpu":"10m","memory":"100Mi"}{"memory":"200Mi"}`))
+	})
+
+	It("resizes running pods in place", func() {
+		Eventually(func() []string { return perPod("cpu", identity) }).Should(HaveLen(4))
+		cpuBefore, memoryBefore := perPod("cpu", identity), perPod("memory", identity)
+		template := kubectl("get", "rs", "-n", testNamespace, "-o", "jsonpath={.items[*].spec.template}")
+		setMode("Resize")
+
+		By("raising memory")
+		Eventually(func() []string { return perPod("memory", statusResources) }).
+			Should(each(`{"cpu":"10m","memory":"125Mi"}{"memory":"250Mi"}`))
+
+		By("raising CPU up to maxGrowthFactor while the HPA stays at its maximum")
+		Eventually(func() []string { return perPod("cpu", statusResources) }).
+			Should(And(HaveLen(4), each(`{"cpu":"200m","memory":"32Mi"}{"cpu":"400m","memory":"64Mi"}`)))
+		Eventually(logs).Should(MatchRegexp(`"reason":"AtCap","pod":"cpu-`))
+
+		By("keeping the same pods without restarts and leaving the ReplicaSets alone")
+		Expect(perPod("cpu", identity)).To(Equal(cpuBefore))
+		Expect(perPod("memory", identity)).To(Equal(memoryBefore))
+		Expect(kubectl("get", "rs", "-n", testNamespace, "-o", "jsonpath={.items[*].spec.template}")).To(Equal(template))
+		Expect(logs()).NotTo(ContainSubstring("Resize rejected"))
+	})
+
+	It("shrinks back to the manifest, not below, when the load is gone", func() {
+		before := perPod("memory", identity)
+		kubectl("exec", "-n", testNamespace, "deploy/memory", "--", "rm", "/data/fill")
+		kubectl("patch", "clusterautoresize", "default", "--type=merge", "-p", `{"spec":{"scaleDownAfter":"15s"}}`)
+		manifest := `{"cpu":"10m","memory":"100Mi"}{"memory":"200Mi"}`
+		Eventually(func() []string { return perPod("memory", statusResources) }).Should(each(manifest))
+		Consistently(func() []string { return perPod("memory", specResources) }, "40s").Should(each(manifest))
+		Expect(perPod("memory", identity)).To(Equal(before))
+	})
+})

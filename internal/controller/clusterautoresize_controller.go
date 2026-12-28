@@ -1,0 +1,294 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	autoscalev1 "example.io/auto-resize-controller/api/v1"
+	"example.io/auto-resize-controller/internal/decision"
+)
+
+// interval is the time between two evaluations of the cluster.
+const interval = 15 * time.Second
+
+// ClusterAutoResizeReconciler evaluates every ReplicaSet in the cluster on a fixed
+// interval while the policy object exists. It changes only running pods, through the
+// pods/resize subresource.
+//
+// Timers live in memory. After a restart or a leader change they start over, which
+// delays a resize but never causes one.
+type ClusterAutoResizeReconciler struct {
+	client.Client
+	// MetricsReader reads metrics.k8s.io, which cannot be watched and so not cached.
+	MetricsReader client.Reader
+	// Now is the clock; nil means time.Now.
+	Now func() time.Time
+
+	workloads map[types.UID]*tracked
+}
+
+// tracked is what is remembered about one ReplicaSet between evaluations.
+type tracked struct {
+	state decision.State
+	// notes and dryRun hold what was already logged, so it is not repeated every tick.
+	notes  map[decision.Note]bool
+	dryRun map[changeKey]decision.Size
+}
+
+type changeKey struct {
+	pod, container string
+	resource       decision.Resource
+}
+
+// +kubebuilder:rbac:groups=autoscale.example.io,resources=clusterautoresizes,verbs=get;list;watch
+// +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods/resize,verbs=patch
+// +kubebuilder:rbac:groups=metrics.k8s.io,resources=pods,verbs=get;list
+
+// Reconcile evaluates the whole cluster once and schedules the next evaluation.
+// Failures are logged and retried on the next interval rather than returned, because
+// exponential backoff would leave the cluster unwatched for minutes.
+func (r *ClusterAutoResizeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	// Not the request's logger: it carries an empty "namespace" key, which would
+	// clash with the workload's.
+	log := ctrl.Log.WithName("autoresize")
+
+	var policy autoscalev1.ClusterAutoResize
+	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
+		if client.IgnoreNotFound(err) == nil {
+			r.workloads = nil
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	cfg, err := policyConfig(policy.Spec)
+	if err != nil {
+		log.Error(err, "Invalid policy, nothing is evaluated until it is fixed")
+		return ctrl.Result{}, nil
+	}
+	if err := r.evaluateCluster(ctx, log, policy.Spec, cfg); err != nil {
+		// A gap breaks the "continuously above" evidence, so all timers start over.
+		r.workloads = nil
+		log.Error(err, "Evaluation failed, nothing was changed")
+	}
+	return ctrl.Result{RequeueAfter: interval}, nil
+}
+
+func (r *ClusterAutoResizeReconciler) evaluateCluster(
+	ctx context.Context, log logr.Logger, spec autoscalev1.ClusterAutoResizeSpec, cfg decision.Config,
+) error {
+	var replicaSets appsv1.ReplicaSetList
+	var pods corev1.PodList
+	var hpas autoscalingv2.HorizontalPodAutoscalerList
+	var metrics metricsv1beta1.PodMetricsList
+	if err := r.List(ctx, &replicaSets); err != nil {
+		return fmt.Errorf("listing ReplicaSets: %w", err)
+	}
+	if err := r.List(ctx, &pods); err != nil {
+		return fmt.Errorf("listing pods: %w", err)
+	}
+	if err := r.List(ctx, &hpas); err != nil {
+		return fmt.Errorf("listing HPAs: %w", err)
+	}
+	if err := r.MetricsReader.List(ctx, &metrics); err != nil {
+		return fmt.Errorf("reading metrics.k8s.io: %w", err)
+	}
+
+	podsByOwner := map[types.UID][]*corev1.Pod{}
+	for i := range pods.Items {
+		if owner := metav1.GetControllerOf(&pods.Items[i]); owner != nil {
+			podsByOwner[owner.UID] = append(podsByOwner[owner.UID], &pods.Items[i])
+		}
+	}
+	metricsByPod := map[types.NamespacedName]*metricsv1beta1.PodMetrics{}
+	for i := range metrics.Items {
+		metricsByPod[client.ObjectKeyFromObject(&metrics.Items[i])] = &metrics.Items[i]
+	}
+	hpaByTarget := cpuHPAs(hpas.Items)
+	excluded := sets.New(spec.ExcludeNamespaces...).Insert(metav1.NamespaceSystem)
+
+	now := time.Now()
+	if r.Now != nil {
+		now = r.Now()
+	}
+	previous := r.workloads
+	r.workloads = map[types.UID]*tracked{}
+	for i := range replicaSets.Items {
+		rs := &replicaSets.Items[i]
+		if excluded.Has(rs.Namespace) || optedOut(rs) {
+			continue
+		}
+		w := decision.Workload{HPA: hpaFor(rs, hpaByTarget)}
+		live := map[string]*corev1.Pod{}
+		for _, pod := range podsByOwner[rs.UID] {
+			if resizable(pod) {
+				live[pod.Name] = pod
+				w.Pods = append(w.Pods, snapshotPod(rs, pod, metricsByPod[client.ObjectKeyFromObject(pod)], now))
+			}
+		}
+		if len(w.Pods) == 0 {
+			continue
+		}
+
+		t := previous[rs.UID]
+		if t == nil {
+			t = &tracked{dryRun: map[changeKey]decision.Size{}}
+		}
+		r.workloads[rs.UID] = t
+		var result decision.Result
+		result, t.state = decision.Evaluate(cfg, now, w, t.state)
+
+		wlog := log.WithValues("namespace", rs.Namespace, "replicaSet", rs.Name)
+		t.reportNotes(wlog, result.Notes)
+		if spec.Mode == autoscalev1.ModeResize {
+			r.resize(ctx, wlog, live, result.Changes)
+		} else {
+			t.reportDryRun(wlog, result.Changes)
+		}
+	}
+	return nil
+}
+
+// resize sends one patch per pod and resource, so that a rejected memory change does
+// not hold back CPU.
+func (r *ClusterAutoResizeReconciler) resize(
+	ctx context.Context, log logr.Logger, pods map[string]*corev1.Pod, changes []decision.Change,
+) {
+	type patchKey struct {
+		pod      string
+		resource decision.Resource
+	}
+	grouped := map[patchKey][]decision.Change{}
+	var order []patchKey
+	for _, c := range changes {
+		k := patchKey{c.Pod, c.Resource}
+		if grouped[k] == nil {
+			order = append(order, k)
+		}
+		grouped[k] = append(grouped[k], c)
+	}
+	for _, k := range order {
+		pod := pods[k.pod]
+		patch, err := resizePatch(pod, grouped[k])
+		if err == nil {
+			target := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: pod.Namespace, Name: pod.Name}}
+			err = r.SubResource("resize").Patch(ctx, target, client.RawPatch(types.StrategicMergePatchType, patch))
+		}
+		for _, c := range grouped[k] {
+			if err != nil {
+				log.Error(err, "Resize rejected", describe(c)...)
+			} else {
+				log.Info("Resized", describe(c)...)
+			}
+		}
+	}
+}
+
+// resizePatch names the pod's UID, so a pod recreated under the same name is not touched.
+func resizePatch(pod *corev1.Pod, changes []decision.Change) ([]byte, error) {
+	sidecars := sets.New[string]()
+	for _, c := range pod.Spec.InitContainers {
+		sidecars.Insert(c.Name)
+	}
+	spec := map[string][]map[string]any{}
+	for _, c := range changes {
+		res := map[string]any{"requests": map[string]string{string(c.Resource): format(c.Resource, c.To.Request)}}
+		if c.To.Limit > 0 {
+			res["limits"] = map[string]string{string(c.Resource): format(c.Resource, c.To.Limit)}
+		}
+		field := "containers"
+		if sidecars.Has(c.Container) {
+			field = "initContainers"
+		}
+		spec[field] = append(spec[field], map[string]any{"name": c.Container, "resources": res})
+	}
+	return json.Marshal(map[string]any{
+		"metadata": map[string]any{"uid": pod.UID},
+		"spec":     spec,
+	})
+}
+
+func (t *tracked) reportNotes(log logr.Logger, notes []decision.Note) {
+	current := map[decision.Note]bool{}
+	for _, n := range notes {
+		current[n] = true
+		if t.notes[n] {
+			continue
+		}
+		log.Info(noteText[n.Code], "reason", n.Code, "pod", n.Pod, "container", n.Container, "resource", n.Resource)
+	}
+	t.notes = current
+}
+
+var noteText = map[decision.NoteCode]string{
+	decision.NoteAtCap:         "Workload needs more than maxPerPod or maxGrowthFactor allows",
+	decision.NoteNoBase:        "Container is not managed: its manifest has no request for this resource",
+	decision.NoteRestartPolicy: "Container is not resized: its resizePolicy would restart it",
+	decision.NoteResizePending: "Node has no room for the resize",
+	decision.NoteNoMetrics:     "No fresh metrics, workload is left alone",
+}
+
+func (t *tracked) reportDryRun(log logr.Logger, changes []decision.Change) {
+	for _, c := range changes {
+		k := changeKey{c.Pod, c.Container, c.Resource}
+		if t.dryRun[k] != c.To {
+			t.dryRun[k] = c.To
+			log.Info("DryRun: would resize", describe(c)...)
+		}
+	}
+}
+
+func describe(c decision.Change) []any {
+	return []any{
+		"pod", c.Pod, "container", c.Container, "resource", c.Resource,
+		"usage", format(c.Resource, c.Usage),
+		"requestFrom", format(c.Resource, c.From.Request), "requestTo", format(c.Resource, c.To.Request),
+		"limitFrom", format(c.Resource, c.From.Limit), "limitTo", format(c.Resource, c.To.Limit),
+	}
+}
+
+func format(r decision.Resource, v int64) string {
+	if r == decision.CPU {
+		return resource.NewMilliQuantity(v, resource.DecimalSI).String()
+	}
+	return resource.NewQuantity(v, resource.BinarySI).String()
+}
+
+// SetupWithManager sets up the controller with the Manager.
+func (r *ClusterAutoResizeReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&autoscalev1.ClusterAutoResize{}).
+		Named("clusterautoresize").
+		Complete(r)
+}

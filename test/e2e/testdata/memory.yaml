@@ -1,0 +1,23 @@
+# Holds a steady 90MiB or so against a request of 100Mi.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: memory
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: memory}}
+  template:
+    metadata: {labels: {app: memory}}
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+      - name: app
+        image: busybox:1.37
+        command: [sh, -c, "dd if=/dev/zero of=/data/fill bs=1M count=90; sleep 1000000"]
+        volumeMounts: [{name: data, mountPath: /data}]
+        resources:
+          requests: {cpu: 10m, memory: 100Mi}
+          limits: {memory: 200Mi}
+      volumes:
+      - name: data
+        emptyDir: {medium: Memory}

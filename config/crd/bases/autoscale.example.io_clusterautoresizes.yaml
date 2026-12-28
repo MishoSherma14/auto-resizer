@@ -1,0 +1,118 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: clusterautoresizes.autoscale.example.io
+spec:
+  group: autoscale.example.io
+  names:
+    kind: ClusterAutoResize
+    listKind: ClusterAutoResizeList
+    plural: clusterautoresizes
+    singular: clusterautoresize
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.mode
+      name: Mode
+      type: string
+    name: v1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          ClusterAutoResize is the single, cluster-wide policy object. It has no status:
+          decisions are reported in the controller's log.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of ClusterAutoResize
+            properties:
+              excludeNamespaces:
+                description: excludeNamespaces are never touched. kube-system is always
+                  excluded.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              maxGrowthFactor:
+                description: maxGrowthFactor caps a container's request at this multiple
+                  of its manifest value.
+                format: int32
+                maximum: 100
+                minimum: 1
+                type: integer
+              maxPerPod:
+                description: maxPerPod caps what one pod may be given.
+                properties:
+                  cpu:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  memory:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                required:
+                - cpu
+                - memory
+                type: object
+              mode:
+                default: DryRun
+                description: mode is DryRun (log only) or Resize.
+                enum:
+                - DryRun
+                - Resize
+                type: string
+              scaleDownAfter:
+                default: 30m
+                description: scaleDownAfter is how long usage must stay below 40%
+                  before each shrink step.
+                type: string
+              scaleUpAfter:
+                default: 30s
+                description: scaleUpAfter is how long CPU must stay above the target.
+                  Memory grows at once.
+                type: string
+              targetUtilization:
+                default: 80
+                description: targetUtilization is the usage, in percent of the request,
+                  above which a pod grows.
+                format: int32
+                maximum: 95
+                minimum: 50
+                type: integer
+            required:
+            - maxGrowthFactor
+            - maxPerPod
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: only one ClusterAutoResize may exist, named default
+          rule: self.metadata.name == 'default'
+    served: true
+    storage: true
+    subresources: {}

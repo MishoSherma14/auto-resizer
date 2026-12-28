@@ -1,0 +1,7 @@
+namespace: auto-resize-controller-system
+namePrefix: auto-resize-controller-
+
+resources:
+- ../crd
+- ../rbac
+- ../manager

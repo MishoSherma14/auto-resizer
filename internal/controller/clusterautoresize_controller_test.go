@@ -1,0 +1,278 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/scheme"
+	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	autoscalev1 "example.io/auto-resize-controller/api/v1"
+)
+
+const (
+	containerName  = "app"
+	deploymentName = "web"
+)
+
+// fakeMetrics stands in for metrics-server, which envtest does not run.
+type fakeMetrics struct {
+	client.Reader
+	now   *time.Time
+	ns    string
+	usage map[string]corev1.ResourceList // by pod
+	err   error
+}
+
+func (f *fakeMetrics) List(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+	if f.err != nil {
+		return f.err
+	}
+	out := list.(*metricsv1beta1.PodMetricsList)
+	for pod, usage := range f.usage {
+		out.Items = append(out.Items, metricsv1beta1.PodMetrics{
+			ObjectMeta: metav1.ObjectMeta{Namespace: f.ns, Name: pod},
+			Timestamp:  metav1.NewTime(*f.now),
+			Containers: []metricsv1beta1.ContainerMetrics{{Name: containerName, Usage: usage}},
+		})
+	}
+	return nil
+}
+
+func resources(cpu, memory string) corev1.ResourceList {
+	return corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse(cpu),
+		corev1.ResourceMemory: resource.MustParse(memory),
+	}
+}
+
+var _ = Describe("ClusterAutoResize controller", func() {
+	var (
+		ns         string
+		now        time.Time
+		metrics    *fakeMetrics
+		reconciler *ClusterAutoResizeReconciler
+		rs         *appsv1.ReplicaSet
+	)
+
+	// The API server is shared by all specs, so each one gets its own namespace.
+	BeforeEach(func() {
+		n := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "test-"}}
+		Expect(k8sClient.Create(ctx, n)).To(Succeed())
+		ns = n.Name
+		now = time.Now()
+		metrics = &fakeMetrics{now: &now, ns: ns, usage: map[string]corev1.ResourceList{}}
+		reconciler = &ClusterAutoResizeReconciler{
+			Client: k8sClient, MetricsReader: metrics, Now: func() time.Time { return now },
+		}
+	})
+
+	createPolicy := func(mode autoscalev1.Mode) {
+		policy := &autoscalev1.ClusterAutoResize{
+			ObjectMeta: metav1.ObjectMeta{Name: "default"},
+			Spec: autoscalev1.ClusterAutoResizeSpec{
+				Mode:            mode,
+				MaxPerPod:       autoscalev1.PodMaximum{CPU: resource.MustParse("4"), Memory: resource.MustParse("8Gi")},
+				MaxGrowthFactor: 4,
+			},
+		}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, policy)).To(Succeed()) })
+	}
+
+	// createWorkload creates a ReplicaSet of the Deployment "web" with running pods.
+	// envtest has no controllers and no kubelet, so both are played by hand.
+	createWorkload := func(replicas int, annotations map[string]string, usage corev1.ResourceList) {
+		labels := map[string]string{"app": deploymentName}
+		spec := corev1.PodSpec{Containers: []corev1.Container{{
+			Name: containerName, Image: "app",
+			Resources: corev1.ResourceRequirements{
+				Requests: resources("500m", "256Mi"), Limits: resources("1", "512Mi"),
+			},
+		}}}
+		isController := true
+		rs = &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns, Name: "web-1", Annotations: annotations,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "Deployment", Name: deploymentName, UID: "d", Controller: &isController,
+				}},
+			},
+			Spec: appsv1.ReplicaSetSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: labels},
+				Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: spec},
+			},
+		}
+		Expect(k8sClient.Create(ctx, rs)).To(Succeed())
+		for i := range replicas {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: ns, Name: fmt.Sprintf("web-1-%d", i), Labels: labels,
+					OwnerReferences: []metav1.OwnerReference{
+						*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet")),
+					},
+				},
+				Spec: spec,
+			}
+			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+			pod.Status.Phase = corev1.PodRunning
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+			metrics.usage[pod.Name] = usage
+		}
+	}
+
+	createHPA := func(current int32) {
+		target := int32(80)
+		hpa := &autoscalingv2.HorizontalPodAutoscaler{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: deploymentName},
+			Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
+				ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Name: deploymentName},
+				MaxReplicas:    4,
+				Metrics: []autoscalingv2.MetricSpec{{
+					Type: autoscalingv2.ResourceMetricSourceType,
+					Resource: &autoscalingv2.ResourceMetricSource{
+						Name: corev1.ResourceCPU,
+						Target: autoscalingv2.MetricTarget{
+							Type: autoscalingv2.UtilizationMetricType, AverageUtilization: &target,
+						},
+					},
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, hpa)).To(Succeed())
+		hpa.Status.CurrentReplicas = current
+		hpa.Status.DesiredReplicas = current
+		Expect(k8sClient.Status().Update(ctx, hpa)).To(Succeed())
+	}
+
+	reconcileFor := func(d time.Duration) {
+		for end := now.Add(d); ; now = now.Add(interval) {
+			res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "default"}})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(res.RequeueAfter).To(Equal(interval))
+			if !now.Before(end) {
+				return
+			}
+		}
+	}
+
+	expectSize := func(requestCPU, limitCPU, requestMemory, limitMemory string) {
+		GinkgoHelper()
+		var pods corev1.PodList
+		Expect(k8sClient.List(ctx, &pods, client.InNamespace(ns))).To(Succeed())
+		Expect(pods.Items).NotTo(BeEmpty())
+		for _, p := range pods.Items {
+			got := p.Spec.Containers[0].Resources
+			Expect([]string{
+				got.Requests.Cpu().String(), got.Limits.Cpu().String(),
+				got.Requests.Memory().String(), got.Limits.Memory().String(),
+			}).To(Equal([]string{requestCPU, limitCPU, requestMemory, limitMemory}), p.Name)
+		}
+	}
+
+	It("resizes CPU of running pods when the HPA is at max, and nothing else", func() {
+		createPolicy(autoscalev1.ModeResize)
+		createWorkload(4, nil, resources("800m", "100Mi"))
+		createHPA(4)
+		reconcileFor(15 * time.Second)
+		expectSize("500m", "1", "256Mi", "512Mi")
+		reconcileFor(15 * time.Second)
+		expectSize("1", "2", "256Mi", "512Mi")
+
+		var after appsv1.ReplicaSet
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(rs), &after)).To(Succeed())
+		Expect(after.ResourceVersion).To(Equal(rs.ResourceVersion))
+	})
+
+	It("leaves CPU to an HPA that can still scale", func() {
+		createPolicy(autoscalev1.ModeResize)
+		createWorkload(3, nil, resources("800m", "100Mi"))
+		createHPA(3)
+		reconcileFor(2 * time.Minute)
+		expectSize("500m", "1", "256Mi", "512Mi")
+	})
+
+	It("resizes memory at once", func() {
+		createPolicy(autoscalev1.ModeResize)
+		createWorkload(2, nil, resources("100m", "240Mi"))
+		createHPA(2)
+		reconcileFor(0)
+		expectSize("500m", "1", "320Mi", "640Mi")
+	})
+
+	It("changes nothing in the default mode", func() {
+		createPolicy("")
+		createWorkload(1, nil, resources("900m", "250Mi"))
+		reconcileFor(2 * time.Minute)
+		expectSize("500m", "1", "256Mi", "512Mi")
+	})
+
+	It("honours the opt-out annotation", func() {
+		createPolicy(autoscalev1.ModeResize)
+		createWorkload(1, map[string]string{EnabledAnnotation: "false"}, resources("900m", "250Mi"))
+		reconcileFor(2 * time.Minute)
+		expectSize("500m", "1", "256Mi", "512Mi")
+	})
+
+	It("restarts timers when metrics.k8s.io was unavailable", func() {
+		createPolicy(autoscalev1.ModeResize)
+		createWorkload(1, nil, resources("800m", "100Mi"))
+		reconcileFor(0)
+		metrics.err = fmt.Errorf("unavailable")
+		now = now.Add(interval)
+		reconcileFor(time.Minute)
+		metrics.err = nil
+		now = now.Add(interval)
+		reconcileFor(0)
+		expectSize("500m", "1", "256Mi", "512Mi")
+	})
+
+	It("accepts only a policy named default", func() {
+		policy := &autoscalev1.ClusterAutoResize{
+			ObjectMeta: metav1.ObjectMeta{Name: "other"},
+			Spec: autoscalev1.ClusterAutoResizeSpec{
+				MaxPerPod:       autoscalev1.PodMaximum{CPU: resource.MustParse("4"), Memory: resource.MustParse("8Gi")},
+				MaxGrowthFactor: 4,
+			},
+		}
+		Expect(k8sClient.Create(ctx, policy)).To(MatchError(ContainSubstring("named default")))
+	})
+
+	It("never touches kube-system", func() {
+		createPolicy(autoscalev1.ModeResize)
+		ns, metrics.ns = metav1.NamespaceSystem, metav1.NamespaceSystem
+		createWorkload(1, nil, resources("900m", "250Mi"))
+		reconcileFor(time.Minute)
+		expectSize("500m", "1", "256Mi", "512Mi")
+	})
+})
+
+var _ = metricsv1beta1.AddToScheme(scheme.Scheme)
