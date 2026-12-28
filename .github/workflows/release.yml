@@ -54,5 +54,7 @@ jobs:
         run: |
           helm package charts/auto-resizer --version "$VERSION" --app-version "$VERSION" -d dist
           helm push "dist/auto-resizer-$VERSION.tgz" "oci://$REGISTRY/$OWNER/charts"
-          gh release create "$GITHUB_REF_NAME" "dist/auto-resizer-$VERSION.tgz" \
-            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          # The release already exists when the tag was created on the Releases page.
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" "dist/auto-resizer-$VERSION.tgz" --repo "$GITHUB_REPOSITORY" --clobber

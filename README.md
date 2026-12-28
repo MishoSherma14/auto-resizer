@@ -69,7 +69,7 @@ Uninstalling stops the controller. Pods keep their current size until they are r
 
 ## Releasing
 
-Pushing a tag such as `v0.1.0` publishes the image, the chart and a GitHub release.
+Pushing a tag such as `v0.1.0`, or creating a release with that new tag on GitHub, publishes the image and the chart.
 
 ## Development
 
