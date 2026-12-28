@@ -273,6 +273,7 @@ var _ = Describe("ClusterAutoResize controller", func() {
 			}},
 		}}
 		Expect(k8sClient.Status().Update(ctx, &pod)).To(Succeed())
+		metrics.err = fmt.Errorf("metrics-server is down")
 		reconcileFor(time.Minute)
 		expectSize("500m", "1", "384Mi", "768Mi")
 	})

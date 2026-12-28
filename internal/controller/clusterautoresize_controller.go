@@ -127,8 +127,12 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 	if err := r.List(ctx, &hpas); err != nil {
 		return fmt.Errorf("listing HPAs: %w", err)
 	}
-	if err := r.MetricsReader.List(ctx, &metrics); err != nil {
-		return fmt.Errorf("reading metrics.k8s.io: %w", err)
+	// Without metrics the rules leave everything alone, except that an OOM kill is still
+	// answered. That needs only the pod's status.
+	metricsErr := r.MetricsReader.List(ctx, &metrics)
+	if metricsErr != nil {
+		metrics.Items = nil
+		logf.FromContext(ctx).Error(metricsErr, "Reading metrics.k8s.io failed, only OOM kills are acted on")
 	}
 
 	podsByOwner := map[types.UID][]*corev1.Pod{}
@@ -177,7 +181,9 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 		result, t.state = decision.Evaluate(cfg, now, w, t.state)
 
 		log := logf.FromContext(ctx).WithValues("namespace", rs.Namespace, "replicaSet", rs.Name)
-		t.reportNotes(log, result.Notes)
+		if metricsErr == nil { // Otherwise every workload would report the same thing.
+			t.reportNotes(log, result.Notes)
+		}
 		if result.HPA != "" {
 			r.scale(logf.IntoContext(ctx, log), hpa, result.HPA, spec.Mode == autoscalev1.ModeDryRun)
 		}

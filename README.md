@@ -145,7 +145,7 @@ To opt a workload out, annotate its Deployment with `autoscale.example.io/enable
 | Symptom | Cause |
 |---|---|
 | `helm install` reports `unauthorized` or `denied` | The packages on ghcr.io are private, or no release exists yet |
-| `reading metrics.k8s.io` errors in the log | metrics-server is missing or not ready |
+| `Reading metrics.k8s.io failed` in the log | metrics-server is missing or not ready. Until it is back, only OOM kills are acted on. Check with `kubectl top pods -A` |
 | `Resize rejected` in the log | The API server refused the change; the message says why, for example a ResourceQuota |
 | Pods do not change | The mode is `DryRun`, the namespace is not included, or the log names one of the reasons under "What is not managed" |
 
