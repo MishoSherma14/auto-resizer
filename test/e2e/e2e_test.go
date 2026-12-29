@@ -20,6 +20,7 @@ package e2e
 
 import (
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -164,6 +165,20 @@ var _ = Describe("auto-resize-controller", Ordered, func() {
 		Eventually(func() []string { return perPod("oversized", statusResources) }).
 			Should(each(`{"cpu":"64m","memory":"64Mi"}{"cpu":"200m","memory":"200Mi"}`))
 		Expect(perPod("oversized", identity)).To(Equal(before))
+		Expect(logs()).NotTo(ContainSubstring("Resize rejected"))
+	})
+
+	It("grows without fixed caps until the node is full, then adds replicas", func() {
+		before, err := strconv.Atoi(kubectl("get", "hpa", "cpu", "-n", testNamespace, "-o", "jsonpath={.spec.maxReplicas}"))
+		Expect(err).NotTo(HaveOccurred())
+		kubectl("patch", "clusterautoresize", "default", "--type=merge", "-p",
+			`{"spec":{"maxPerPod":null,"maxGrowthFactor":null,"maxReplicasFactor":null}}`)
+		Eventually(logs).Should(MatchRegexp(`"reason":"NodeFull","pod":"cpu-`))
+		Eventually(func() (int, error) {
+			return strconv.Atoi(kubectl("get", "hpa", "cpu", "-n", testNamespace, "-o", "jsonpath={.spec.maxReplicas}"))
+		}).Should(BeNumerically(">", before))
+		By("never asking the node for more than it has")
+		Expect(perPod("cpu", `{.status.conditions[?(@.type=="PodResizePending")].reason}`)).To(BeEmpty())
 		Expect(logs()).NotTo(ContainSubstring("Resize rejected"))
 	})
 })

@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	resourcehelper "k8s.io/component-helpers/resource"
 	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
 
 	autoscalev1 "example.io/auto-resize-controller/api/v1"
@@ -55,13 +56,24 @@ func policyConfig(spec autoscalev1.ClusterAutoResizeSpec) (decision.Config, erro
 		TargetUtilization: int64(spec.TargetUtilization),
 		ScaleUpAfter:      30 * time.Second,
 		ScaleDownAfter:    30 * time.Minute,
-		MaxPerPod: map[decision.Resource]int64{
-			decision.CPU:    spec.MaxPerPod.CPU.MilliValue(),
-			decision.Memory: spec.MaxPerPod.Memory.Value(),
-		},
-		MaxGrowthFactor:   int64(spec.MaxGrowthFactor),
-		MaxReplicasFactor: 2,
+		MaxPerPod:         map[decision.Resource]int64{},
 		MaxSampleAge:      maxSampleAge,
+	}
+	if m := spec.MaxPerPod; m != nil {
+		if m.CPU != nil {
+			cfg.MaxPerPod[decision.CPU] = m.CPU.MilliValue()
+		}
+		if m.Memory != nil {
+			cfg.MaxPerPod[decision.Memory] = m.Memory.Value()
+		}
+		for r, v := range cfg.MaxPerPod {
+			if v <= 0 {
+				return cfg, fmt.Errorf("maxPerPod.%s must be positive", r)
+			}
+		}
+	}
+	if spec.MaxGrowthFactor != nil {
+		cfg.MaxGrowthFactor = int64(*spec.MaxGrowthFactor)
 	}
 	if spec.MaxReplicasFactor != nil {
 		cfg.MaxReplicasFactor = int64(*spec.MaxReplicasFactor)
@@ -88,12 +100,7 @@ func policyConfig(spec autoscalev1.ClusterAutoResizeSpec) (decision.Config, erro
 			return cfg, fmt.Errorf("optimize.window must be at least 1m")
 		}
 	}
-	switch {
-	case cfg.MaxPerPod[decision.CPU] <= 0 || cfg.MaxPerPod[decision.Memory] <= 0:
-		return cfg, fmt.Errorf("maxPerPod.cpu and maxPerPod.memory must be positive")
-	case cfg.MaxGrowthFactor < 1:
-		return cfg, fmt.Errorf("maxGrowthFactor must be at least 1")
-	case cfg.ScaleUpAfter < 0 || cfg.ScaleDownAfter < 0:
+	if cfg.ScaleUpAfter < 0 || cfg.ScaleDownAfter < 0 {
 		return cfg, fmt.Errorf("scaleUpAfter and scaleDownAfter must not be negative")
 	}
 	return cfg, nil
@@ -235,9 +242,31 @@ func resizable(pod *corev1.Pod) bool {
 		pod.Spec.Resources == nil // Pod-level resources follow different resize rules.
 }
 
+// freeByNode returns what each node could still give: allocatable minus the requests of
+// every pod on it, the way the scheduler and the kubelet count them.
+func freeByNode(nodes []corev1.Node, pods []corev1.Pod) map[string]map[decision.Resource]int64 {
+	out := make(map[string]map[decision.Resource]int64, len(nodes))
+	for i := range nodes {
+		out[nodes[i].Name] = amounts(nodes[i].Status.Allocatable)
+	}
+	for i := range pods {
+		p := &pods[i]
+		free, ok := out[p.Spec.NodeName]
+		if !ok || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		requests := resourcehelper.PodRequests(p, resourcehelper.PodResourcesOptions{UseStatusResources: true})
+		for r, v := range amounts(requests) {
+			free[r] -= v
+		}
+	}
+	return out
+}
+
 func snapshotPod(rs *appsv1.ReplicaSet, pod *corev1.Pod, m *metricsv1beta1.PodMetrics, now time.Time) decision.Pod {
 	out := decision.Pod{
 		Name:          pod.Name,
+		Node:          pod.Spec.NodeName,
 		Initializing:  initializing(pod, now),
 		ResizePending: conditionTrue(pod, corev1.PodResizePending),
 		Guaranteed:    pod.Status.QOSClass == corev1.PodQOSGuaranteed,

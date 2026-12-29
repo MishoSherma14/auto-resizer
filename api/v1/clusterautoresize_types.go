@@ -35,10 +35,10 @@ const (
 
 // PodMaximum is the most one pod may be given, summed over its containers.
 type PodMaximum struct {
-	// +required
-	CPU resource.Quantity `json:"cpu"`
-	// +required
-	Memory resource.Quantity `json:"memory"`
+	// +optional
+	CPU *resource.Quantity `json:"cpu,omitempty"`
+	// +optional
+	Memory *resource.Quantity `json:"memory,omitempty"`
 }
 
 // ContainerMinimum is the least a container's request may be lowered to.
@@ -95,22 +95,21 @@ type ClusterAutoResizeSpec struct {
 	// +optional
 	ScaleDownAfter *metav1.Duration `json:"scaleDownAfter,omitempty"`
 
-	// maxPerPod caps what one pod may be given.
-	// +required
-	MaxPerPod PodMaximum `json:"maxPerPod"`
+	// maxPerPod is an optional cap on what one pod may be given. Without it only the room
+	// on the node limits growth.
+	// +optional
+	MaxPerPod *PodMaximum `json:"maxPerPod,omitempty"`
 
-	// maxGrowthFactor caps a container's request at this multiple of its manifest value.
+	// maxGrowthFactor is an optional cap on a container's request, as a multiple of its
+	// manifest value.
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=100
-	// +required
-	MaxGrowthFactor int32 `json:"maxGrowthFactor"`
+	// +optional
+	MaxGrowthFactor *int32 `json:"maxGrowthFactor,omitempty"`
 
-	// maxReplicasFactor lets the controller raise an HPA's maxReplicas, one at a time and
-	// up to this multiple of its original value, once every pod is at its CPU cap.
-	// 1 leaves HPAs alone.
-	// +kubebuilder:default=2
+	// maxReplicasFactor is an optional cap on an HPA's maxReplicas, as a multiple of its
+	// original value. The controller raises maxReplicas one at a time once no pod can get
+	// more CPU. 1 leaves HPAs alone.
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=10
 	// +optional
 	MaxReplicasFactor *int32 `json:"maxReplicasFactor,omitempty"`
 

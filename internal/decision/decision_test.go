@@ -33,6 +33,7 @@ func config() Config {
 		ScaleDownAfter:    30 * time.Minute,
 		MaxPerPod:         map[Resource]int64{CPU: 4000, Memory: 8192 * mi},
 		MaxGrowthFactor:   4,
+		MaxReplicasFactor: 1,
 		MaxSampleAge:      2 * time.Minute,
 	}
 }

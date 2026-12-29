@@ -61,14 +61,16 @@ spec:
                 type: array
                 x-kubernetes-list-type: set
               maxGrowthFactor:
-                description: maxGrowthFactor caps a container's request at this multiple
-                  of its manifest value.
+                description: |-
+                  maxGrowthFactor is an optional cap on a container's request, as a multiple of its
+                  manifest value.
                 format: int32
-                maximum: 100
                 minimum: 1
                 type: integer
               maxPerPod:
-                description: maxPerPod caps what one pod may be given.
+                description: |-
+                  maxPerPod is an optional cap on what one pod may be given. Without it only the room
+                  on the node limits growth.
                 properties:
                   cpu:
                     anyOf:
@@ -82,18 +84,13 @@ spec:
                     - type: string
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
-                required:
-                - cpu
-                - memory
                 type: object
               maxReplicasFactor:
-                default: 2
                 description: |-
-                  maxReplicasFactor lets the controller raise an HPA's maxReplicas, one at a time and
-                  up to this multiple of its original value, once every pod is at its CPU cap.
-                  1 leaves HPAs alone.
+                  maxReplicasFactor is an optional cap on an HPA's maxReplicas, as a multiple of its
+                  original value. The controller raises maxReplicas one at a time once no pod can get
+                  more CPU. 1 leaves HPAs alone.
                 format: int32
-                maximum: 10
                 minimum: 1
                 type: integer
               mode:
@@ -157,9 +154,6 @@ spec:
                 maximum: 95
                 minimum: 50
                 type: integer
-            required:
-            - maxGrowthFactor
-            - maxPerPod
             type: object
         required:
         - spec

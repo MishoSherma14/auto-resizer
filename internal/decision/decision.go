@@ -48,6 +48,10 @@ const (
 	// the window sits a fifth below the target: at a target of 80, peak x 1.5.
 	optimizeHeadroomPercent = 120
 
+	// minNodeShare: room for less than a tenth more CPU counts as none. Handing out
+	// crumbs would help no pod and hide that the node is full.
+	minNodeShare = 10
+
 	// oomGrowPercent is the size after an OOM kill, in percent of the size before.
 	oomGrowPercent = 150
 	// oomRecent is how old an OOM kill may be and still be answered. It outlasts the
@@ -64,15 +68,17 @@ type Config struct {
 	TargetUtilization int64
 	ScaleUpAfter      time.Duration
 	ScaleDownAfter    time.Duration
-	MaxPerPod         map[Resource]int64
-	MaxGrowthFactor   int64
+	// MaxPerPod and MaxGrowthFactor are optional caps; a missing or zero value is no cap.
+	// The room on the node always limits growth.
+	MaxPerPod       map[Resource]int64
+	MaxGrowthFactor int64
 	// OptimizeWindow is how much usage history is needed before a request may drop
 	// below the manifest. Zero turns that off.
 	OptimizeWindow time.Duration
 	// OptimizeMinimum is the least a request may be lowered to.
 	OptimizeMinimum map[Resource]int64
 	// MaxReplicasFactor caps an HPA's maxReplicas at this multiple of its original
-	// value. At 1 or less the HPA is left alone.
+	// value. Zero is no cap, 1 leaves the HPA alone.
 	MaxReplicasFactor int64
 	// MaxSampleAge is the age after which a metrics sample is ignored.
 	MaxSampleAge time.Duration
@@ -102,6 +108,8 @@ type Container struct {
 // Pod is one running pod of a workload.
 type Pod struct {
 	Name string
+	// Node is the key into Workload.Free.
+	Node string
 	// SampleTime is when Usage was measured. Zero means there are no metrics.
 	SampleTime time.Time
 	// Initializing pods are left out of the CPU average, as the HPA does, so a
@@ -144,6 +152,9 @@ const (
 type Workload struct {
 	HPA  HPA
 	Pods []Pod
+	// Free is what each node could still give, that is allocatable minus requested.
+	// A node that is not listed does not limit growth.
+	Free map[string]map[Resource]int64
 }
 
 // Change is one container resource to resize.
@@ -169,6 +180,8 @@ type NoteCode string
 const (
 	// NoteAtCap: maxPerPod or maxGrowthFactor stops the growth the load asks for.
 	NoteAtCap NoteCode = "AtCap"
+	// NoteNodeFull: the node has no room for the growth the load asks for.
+	NoteNodeFull NoteCode = "NodeFull"
 	// NoteNoBase: the manifest has no request, so utilization or growth is undefined.
 	NoteNoBase NoteCode = "NoManifestRequest"
 	// NoteRestartPolicy: resizing would restart the container.
@@ -231,6 +244,7 @@ type evaluation struct {
 	cfg     Config
 	now     time.Time
 	hpa     HPA
+	free    map[string]map[Resource]int64
 	prev    State
 	next    State
 	changes []Change
@@ -248,13 +262,16 @@ type evaluation struct {
 // pass the returned State to the next evaluation of the same workload.
 func Evaluate(cfg Config, now time.Time, w Workload, prev State) (Result, State) {
 	e := &evaluation{
-		cfg: cfg, now: now, hpa: w.HPA, prev: prev, noted: map[Note]bool{}, answered: map[string]bool{},
+		cfg: cfg, now: now, hpa: w.HPA, free: map[string]map[Resource]int64{}, prev: prev, noted: map[Note]bool{}, answered: map[string]bool{},
 		next: State{
 			since: map[string]time.Time{}, peaks: map[usageKey]history{},
 			oomHandled: map[string]time.Time{}, oomLast: maps.Clone(prev.oomLast),
 		},
 	}
 
+	for node, free := range w.Free {
+		e.free[node] = maps.Clone(free)
+	}
 	pods := clonePods(w.Pods)
 	var fresh []*Pod
 	for i := range pods {
@@ -419,12 +436,12 @@ func (e *evaluation) oomKill(p *Pod, c *Container) {
 	}
 }
 
-// replicas is the last resort: once every pod is at its CPU cap and the HPA at its
+// replicas is the last resort: once no pod can get more CPU and the HPA is at its
 // maximum, the maximum grows one replica at a time. It returns to the original when the
 // extra replicas are no longer used.
 func (e *evaluation) replicas(pods []Pod) {
 	h := e.hpa
-	if !h.Exists || e.cfg.MaxReplicasFactor <= 1 {
+	if !h.Exists || e.cfg.MaxReplicasFactor == 1 {
 		return
 	}
 	switch {
@@ -436,7 +453,7 @@ func (e *evaluation) replicas(pods []Pod) {
 		}
 
 	case !e.cappedSince.IsZero() && h.AtMax:
-		if h.MaxReplicas >= h.OriginalMax*e.cfg.MaxReplicasFactor {
+		if f := e.cfg.MaxReplicasFactor; f > 0 && h.MaxReplicas >= h.OriginalMax*f {
 			e.note(Note{Code: NoteReplicasAtCap})
 			return
 		}
@@ -460,16 +477,35 @@ func (e *evaluation) replicas(pods []Pod) {
 	}
 }
 
-// ceiling is the most the container's request may be, given the caps and what the
-// pod's other containers have.
+// ceiling is the most the container's request may be, given the node, the optional caps
+// and what the pod's other containers have.
 func (e *evaluation) ceiling(p *Pod, c *Container, r Resource) int64 {
-	budget := e.cfg.MaxPerPod[r]
-	for i := range p.Containers {
-		if o := &p.Containers[i]; o.Name != c.Name {
-			budget -= o.Current[r].Request
+	limit := int64(math.MaxInt64)
+	if budget, ok := e.cfg.MaxPerPod[r]; ok {
+		for i := range p.Containers {
+			if o := &p.Containers[i]; o.Name != c.Name {
+				budget -= o.Current[r].Request
+			}
 		}
+		limit = budget
 	}
-	return min(budget, mulDivCeil(c.Base[r].Request, e.cfg.MaxGrowthFactor, 1))
+	if f := e.cfg.MaxGrowthFactor; f > 0 {
+		limit = min(limit, mulDivCeil(c.Base[r].Request, f, 1))
+	}
+	return min(limit, e.nodeCeiling(p, c, r))
+}
+
+// nodeCeiling is the largest request the container's node has room for.
+func (e *evaluation) nodeCeiling(p *Pod, c *Container, r Resource) int64 {
+	free, ok := e.free[p.Node][r]
+	if !ok {
+		return math.MaxInt64
+	}
+	request := c.Current[r].Request
+	if r == CPU && free < request/minNodeShare {
+		return request
+	}
+	return request + max(free, 0)
 }
 
 // managed reports whether the rules can apply to the container's resource.
@@ -493,16 +529,25 @@ func (e *evaluation) grow(p *Pod, c *Container, r Resource, need, want, usage in
 		return
 	}
 
-	limitBudget := e.cfg.MaxPerPod[r]
+	limitBudget, budgeted := e.cfg.MaxPerPod[r]
+	if !budgeted {
+		limitBudget = math.MaxInt64
+	}
 	for i := range p.Containers {
 		if o := &p.Containers[i]; o.Name != c.Name {
 			size := o.Current[r]
-			limitBudget -= max(size.Request, size.Limit)
+			if budgeted {
+				limitBudget -= max(size.Request, size.Limit)
+			}
 		}
 	}
 	ceiling := e.ceiling(p, c, r)
 	if need > ceiling {
-		e.note(Note{Code: NoteAtCap, Pod: p.Name, Container: c.Name, Resource: r})
+		code := NoteAtCap
+		if ceiling == e.nodeCeiling(p, c, r) {
+			code = NoteNodeFull
+		}
+		e.note(Note{Code: code, Pod: p.Name, Container: c.Name, Resource: r})
 	}
 
 	to := Size{Request: min(roundUp(want, r), ceiling)}
@@ -633,6 +678,9 @@ func (e *evaluation) apply(p *Pod, c *Container, r Resource, to Size, usage int6
 			return
 		}
 		c.Current[r] = to
+	}
+	if free, ok := e.free[p.Node]; ok {
+		free[r] -= to.Request - from.Request
 	}
 	e.changes = append(e.changes, Change{
 		Pod: p.Name, Container: c.Name, Resource: r, From: from, To: to, Usage: usage,

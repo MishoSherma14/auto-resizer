@@ -75,6 +75,7 @@ type changeKey struct {
 // +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods/resize,verbs=patch
 // +kubebuilder:rbac:groups=metrics.k8s.io,resources=pods,verbs=get;list
 
@@ -116,6 +117,7 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 ) error {
 	var replicaSets appsv1.ReplicaSetList
 	var pods corev1.PodList
+	var nodes corev1.NodeList
 	var hpas autoscalingv2.HorizontalPodAutoscalerList
 	var metrics metricsv1beta1.PodMetricsList
 	if err := r.List(ctx, &replicaSets); err != nil {
@@ -123,6 +125,9 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 	}
 	if err := r.List(ctx, &pods); err != nil {
 		return fmt.Errorf("listing pods: %w", err)
+	}
+	if err := r.List(ctx, &nodes); err != nil {
+		return fmt.Errorf("listing nodes: %w", err)
 	}
 	if err := r.List(ctx, &hpas); err != nil {
 		return fmt.Errorf("listing HPAs: %w", err)
@@ -147,6 +152,7 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 	}
 	hpaByTarget := indexHPAs(hpas.Items)
 	managed := namespaceFilter(spec)
+	free := freeByNode(nodes.Items, pods.Items)
 
 	now := time.Now()
 	if r.Now != nil {
@@ -160,7 +166,7 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 			continue
 		}
 		hpa := hpaFor(rs, hpaByTarget)
-		w := decision.Workload{HPA: hpa.HPA}
+		w := decision.Workload{HPA: hpa.HPA, Free: free}
 		live := map[string]*corev1.Pod{}
 		for _, pod := range podsByOwner[rs.UID] {
 			if resizable(pod) {
@@ -183,6 +189,11 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 		log := logf.FromContext(ctx).WithValues("namespace", rs.Namespace, "replicaSet", rs.Name)
 		if metricsErr == nil { // Otherwise every workload would report the same thing.
 			t.reportNotes(log, result.Notes)
+		}
+		for _, c := range result.Changes { // The next workload sees what is left.
+			if room, ok := free[live[c.Pod].Spec.NodeName]; ok {
+				room[c.Resource] -= c.To.Request - c.From.Request
+			}
 		}
 		if result.HPA != "" {
 			r.scale(logf.IntoContext(ctx, log), hpa, result.HPA, spec.Mode == autoscalev1.ModeDryRun)
@@ -294,10 +305,11 @@ func (t *tracked) reportNotes(log logr.Logger, notes []decision.Note) {
 
 var noteText = map[decision.NoteCode]string{
 	decision.NoteAtCap:               "Workload needs more than maxPerPod or maxGrowthFactor allows",
+	decision.NoteNodeFull:            "Node has no room for the growth this pod needs",
 	decision.NoteNoBase:              "Container is not managed: its manifest has no request for this resource",
 	decision.NoteRestartPolicy:       "Container is not resized: its resizePolicy would restart it",
 	decision.NoteResizePending:       "Node has no room for the resize",
-	decision.NoteReplicasAtCap:       "Every pod is at its CPU cap and maxReplicasFactor allows no more replicas",
+	decision.NoteReplicasAtCap:       "No pod can get more CPU and maxReplicasFactor allows no more replicas",
 	decision.NoteHPAChangedElsewhere: "maxReplicas was changed by someone else after the controller raised it",
 	decision.NotePinnedLimit:         "Container is not optimized: its manifest sets the limit equal to the request",
 	decision.NoteNoMetrics:           "No fresh metrics, workload is left alone",

@@ -80,6 +80,9 @@ var _ = Describe("ClusterAutoResize controller", func() {
 		metrics    *fakeMetrics
 		reconciler *ClusterAutoResizeReconciler
 		rs         *appsv1.ReplicaSet
+
+		maxGrowthFactor *int32
+		nodeName        string
 	)
 
 	// The API server is shared by all specs, so each one gets its own namespace.
@@ -87,6 +90,7 @@ var _ = Describe("ClusterAutoResize controller", func() {
 		n := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "test-"}}
 		Expect(k8sClient.Create(ctx, n)).To(Succeed())
 		ns = n.Name
+		maxGrowthFactor, nodeName = nil, ""
 		now = time.Now()
 		metrics = &fakeMetrics{now: &now, ns: ns, usage: map[string]corev1.ResourceList{}}
 		reconciler = &ClusterAutoResizeReconciler{
@@ -99,8 +103,7 @@ var _ = Describe("ClusterAutoResize controller", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: "default"},
 			Spec: autoscalev1.ClusterAutoResizeSpec{
 				Mode:            mode,
-				MaxPerPod:       autoscalev1.PodMaximum{CPU: resource.MustParse("4"), Memory: resource.MustParse("8Gi")},
-				MaxGrowthFactor: 4,
+				MaxGrowthFactor: maxGrowthFactor,
 			},
 		}
 		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
@@ -141,6 +144,7 @@ var _ = Describe("ClusterAutoResize controller", func() {
 				},
 				Spec: spec,
 			}
+			pod.Spec.NodeName = nodeName
 			Expect(k8sClient.Create(ctx, pod)).To(Succeed())
 			pod.Status.Phase = corev1.PodRunning
 			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
@@ -278,7 +282,29 @@ var _ = Describe("ClusterAutoResize controller", func() {
 		expectSize("500m", "1", "384Mi", "768Mi")
 	})
 
+	It("grows past any fixed size, but not past the node", func() {
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "small"}}
+		Expect(k8sClient.Create(ctx, node)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, node)).To(Succeed()) })
+		node.Status.Allocatable = resources("16", "8Gi")
+		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+
+		createPolicy(autoscalev1.ModeResize)
+		nodeName = "small"
+		createWorkload(1, nil, resources("8", "100Mi"))
+		reconcileFor(0)
+		expectSize("10", "20", "256Mi", "512Mi")
+		for name := range metrics.usage {
+			metrics.usage[name] = resources("15", "100Mi")
+		}
+		now = now.Add(interval)
+		reconcileFor(0)
+		expectSize("16", "32", "256Mi", "512Mi")
+	})
+
 	It("raises and restores maxReplicas of the HPA", func() {
+		factor := int32(4)
+		maxGrowthFactor = &factor
 		createPolicy(autoscalev1.ModeResize)
 		createWorkload(4, nil, resources("5", "100Mi")) // Far beyond the 4x cap of 2 CPUs.
 		createHPA(4)
@@ -316,10 +342,6 @@ var _ = Describe("ClusterAutoResize controller", func() {
 	It("accepts only a policy named default", func() {
 		policy := &autoscalev1.ClusterAutoResize{
 			ObjectMeta: metav1.ObjectMeta{Name: "other"},
-			Spec: autoscalev1.ClusterAutoResizeSpec{
-				MaxPerPod:       autoscalev1.PodMaximum{CPU: resource.MustParse("4"), Memory: resource.MustParse("8Gi")},
-				MaxGrowthFactor: 4,
-			},
 		}
 		Expect(k8sClient.Create(ctx, policy)).To(MatchError(ContainSubstring("named default")))
 	})

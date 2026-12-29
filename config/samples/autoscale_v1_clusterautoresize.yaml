@@ -7,9 +7,6 @@ spec:
   targetUtilization: 80
   scaleUpAfter: 30s
   scaleDownAfter: 30m
-  maxPerPod: {cpu: "4", memory: 8Gi}
-  maxGrowthFactor: 4
-  maxReplicasFactor: 2
   optimize:
     enabled: true
     window: 24h

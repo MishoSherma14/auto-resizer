@@ -30,13 +30,10 @@ policy:
     targetUtilization: 80
     scaleUpAfter: 30s
     scaleDownAfter: 30m
-    maxPerPod:
-      cpu: "4"
-      memory: 8Gi
-    maxGrowthFactor: 4
-    # Raises an HPA's maxReplicas up to this multiple once every pod is at its CPU cap.
-    # 1 leaves HPAs alone.
-    maxReplicasFactor: 2
+    # Growth is limited only by the room on the nodes. Optional caps:
+    # maxPerPod: {cpu: "4", memory: 8Gi}
+    # maxGrowthFactor: 4      # Request, as a multiple of the manifest.
+    # maxReplicasFactor: 2    # HPA maxReplicas, as a multiple. 1 leaves HPAs alone.
     # Lowers requests below the manifest when the highest usage of the window shows that
     # a workload was given too much. Limits are left alone.
     optimize:

@@ -9,8 +9,10 @@ It works on its own and alongside your HPAs, in this order:
 
 1. The HPA adds pods, up to its maximum.
 2. At that maximum, the controller makes the pods larger.
-3. When the pods are at their cap too, it raises the HPA's maximum, one replica at a time.
+3. When the nodes have no more room for them, it raises the HPA's maximum, one replica at a time, so that new pods can go to other nodes.
 4. When a workload has more than it needs, it takes the surplus back.
+
+There are no fixed size or replica limits: a workload gets what it needs, as long as the cluster has it.
 
 **Status: stage 1 (MVP).** The webhook (stage 2) and eviction and Slack notifications (stage 3) do not exist yet.
 
@@ -47,6 +49,18 @@ helm uninstall auto-resizer --namespace auto-resizer
 
 Uninstalling stops the controller. Pods keep their current size until they are recreated, and an HPA maximum that was raised stays raised: its previous value is in the annotation `autoscale.example.io/original-max-replicas`. Helm neither upgrades nor deletes the CRD.
 
+### Upgrading from 0.1.0
+
+0.1.0 had mandatory caps. Update the CRD first, and do not reuse the old values, which contain them:
+
+```bash
+kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.com/MishoSherma14/auto-resizer/main/charts/auto-resizer/crds/autoscale.example.io_clusterautoresizes.yaml
+```
+
+```bash
+helm upgrade auto-resizer oci://ghcr.io/mishosherma14/charts/auto-resizer --namespace auto-resizer --reset-values
+```
+
 ## Configuration
 
 The chart creates one cluster-wide `ClusterAutoResize` object named `default` from `policy.spec`:
@@ -57,16 +71,16 @@ The chart creates one cluster-wide `ClusterAutoResize` object named `default` fr
 | `targetUtilization` | `80` | Percent of the request above which a pod grows (50 to 95) |
 | `scaleUpAfter` | `30s` | How long CPU must stay above the target while the pods still cope. Urgent cases do not wait |
 | `scaleDownAfter` | `30m` | How long usage must stay below 40% before each shrink step |
-| `maxPerPod` | `cpu: 4`, `memory: 8Gi` | The most one pod may get, summed over its containers |
-| `maxGrowthFactor` | `4` | The most a request may grow, as a multiple of its manifest value |
-| `maxReplicasFactor` | `2` | How far an HPA's `maxReplicas` may be raised, as a multiple of its original value. `1` leaves HPAs alone |
+| `maxPerPod` | none | Optional cap on one pod, summed over its containers, for example `{cpu: "4", memory: 8Gi}` |
+| `maxGrowthFactor` | none | Optional cap on a request, as a multiple of its manifest value |
+| `maxReplicasFactor` | none | Optional cap on an HPA's `maxReplicas`, as a multiple of its original value. `1` leaves HPAs alone |
 | `optimize.enabled` | `true` | Lower oversized requests below the manifest. Off if `optimize` is omitted from an object you create yourself |
 | `optimize.window` | `24h` | Usage history needed first. Its highest usage decides the size |
 | `optimize.minimum` | `cpu: 10m`, `memory: 32Mi` | The least a request may be lowered to |
 | `includeNamespaces` | `[]` | When not empty, only these namespaces are managed |
 | `excludeNamespaces` | `[kube-system]` | Namespaces that are never touched |
 
-`maxPerPod` and `maxGrowthFactor` are required when you create the object yourself. The image, replicas, resources and scheduling settings are in [values.yaml](charts/auto-resizer/values.yaml).
+The image, replicas, resources and scheduling settings are in [values.yaml](charts/auto-resizer/values.yaml).
 
 ## Rules
 
@@ -77,14 +91,15 @@ Utilization is a percentage of the pod's current request. The cluster is evaluat
 | CPU > 80%, HPA below its maximum | Nothing, the HPA scales out |
 | CPU > 80%, HPA at its maximum | At once: request = average usage / 0.8, on every pod of the workload |
 | CPU > 80%, no CPU-based HPA | The same, after 30 seconds, or at once if usage reaches the request |
-| Every pod at its CPU cap for 30 seconds, HPA at its maximum | `maxReplicas` + 1, up to `maxReplicasFactor` |
+| No pod can get more CPU for 30 seconds, because its node is full or an optional cap is reached, and the HPA is at its maximum | `maxReplicas` + 1, once the previous replica is running |
 | Replicas back at the original maximum or below for 30 minutes | `maxReplicas` returns to its original value |
 | Memory > 80% | That pod only, immediately: usage / 0.8, but at least +25% |
 | Container was OOMKilled | At once, even without metrics: request and limit +50%. Its memory does not shrink for 24 hours |
 | < 40% for 30 minutes | −20%, then another 30 minutes. Not below the manifest, unless optimization shows less is enough |
 | Metrics missing or older than 2 minutes | Nothing, and the timer starts over. An OOM kill is still answered |
 
-- Limits grow with requests in the manifest's proportion, up to `maxPerPod`. A limit that is already higher is not reduced.
+- A pod never asks for more than its node has free (allocatable minus the requests of all pods on it). If less is free than needed, it takes what there is.
+- Limits grow with requests in the manifest's proportion, up to `maxPerPod` if it is set. A limit that is already higher is not reduced.
 - The QoS class never changes: a Burstable pod's requests stop just short of its limits.
 - The 30 seconds and 30 minutes are measured in metric sample time, so reading one sample twice is not evidence.
 - The reaction time is mostly metrics-server's: a new sample arrives every 15 seconds with its usual manifest, every 60 seconds with `--metric-resolution=60s`. The resize itself is applied by the kubelet within moments.
@@ -122,9 +137,10 @@ The reason is logged once:
 - `NoManifestRequest`: the container has no request (or limit) in the manifest. This includes sidecars injected by webhooks and values that come from a LimitRange.
 - `ResizeWouldRestart`: the container has `resizePolicy: RestartContainer`.
 - `ResizePending`: the node has no room. The pod does not grow further until the previous resize is applied.
-- `AtCap`: `maxPerPod` or `maxGrowthFactor` is exhausted.
+- `NodeFull`: the node has no room for the growth the pod needs.
+- `AtCap`: an optional cap, `maxPerPod` or `maxGrowthFactor`, is reached.
 
-- `ReplicasAtCap`: every pod is at its CPU cap and `maxReplicasFactor` is exhausted.
+- `ReplicasAtCap`: no pod can get more CPU and the optional `maxReplicasFactor` is reached.
 
 Cluster components are never touched: `kube-system` (API server, etcd, scheduler, DNS), `kube-public`, `kube-node-lease`, and in any namespace the pods with a `system-cluster-critical` or `system-node-critical` priority class. Other infrastructure, such as ingress or monitoring, is managed like any workload unless you exclude its namespace.
 
@@ -134,11 +150,15 @@ To opt a workload out, annotate its Deployment with `autoscale.example.io/enable
 
 ## Known limitations
 
+- **A memory leak looks like load.** Without `maxPerPod` or `maxGrowthFactor`, a leaking container keeps growing until its node is full, and leaves no room there for other pods. Set a cap for workloads you do not trust.
+- A bigger pod does not help an application that cannot use it, such as a single-threaded one that already fills one core.
+- Growing workloads can make a node autoscaler add nodes. Set limits on cost there.
+
 - A sudden memory spike can kill a container before any metric shows it. The controller raises its memory right after the first kill, but cannot prevent that kill. If the need is much larger, it takes several restarts, slowed down by the kubelet's crash-loop back-off.
 - CPU shortage can fail a liveness probe within seconds of a load spike, before a new metrics sample arrives. Give liveness probes some slack.
 - Some runtimes fix their size at startup. A JVM, for example, does not extend its maximum heap when the container gets more memory.
 - A new pod starts at its manifest size and is resized only after it shows load. The stage 2 webhook will change that.
-- When a node is full, the resize waits (`ResizePending`). Nothing is evicted before stage 3.
+- When a node is full, a pod on it stops growing. With an HPA new replicas take the load; without one, nothing moves the pod to another node before stage 3.
 
 ## Troubleshooting
 
