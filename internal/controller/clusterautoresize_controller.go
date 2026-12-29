@@ -61,6 +61,8 @@ type ClusterAutoResizeReconciler struct {
 // tracked is what is remembered about one ReplicaSet between evaluations.
 type tracked struct {
 	state decision.State
+	// dryRunState means that the state comes from a DryRun evaluation.
+	dryRunState bool
 	// notes and dryRun hold what was already logged, so it is not repeated every tick.
 	notes  map[decision.Note]bool
 	dryRun map[changeKey]decision.Size
@@ -183,6 +185,11 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 			t = &tracked{dryRun: map[changeKey]decision.Size{}}
 		}
 		r.workloads[rs.UID] = t
+		dryRun := spec.Mode == autoscalev1.ModeDryRun
+		if t.dryRunState && !dryRun {
+			t.state = t.state.WithoutAnswers()
+		}
+		t.dryRunState = dryRun
 		var result decision.Result
 		result, t.state = decision.Evaluate(cfg, now, w, t.state)
 
@@ -196,9 +203,9 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 			}
 		}
 		if result.HPA != "" {
-			r.scale(logf.IntoContext(ctx, log), hpa, result.HPA, spec.Mode == autoscalev1.ModeDryRun)
+			r.scale(logf.IntoContext(ctx, log), hpa, result.HPA, dryRun)
 		}
-		if spec.Mode != autoscalev1.ModeDryRun {
+		if !dryRun {
 			r.resize(logf.IntoContext(ctx, log), live, result.Changes)
 		} else {
 			t.reportDryRun(log, result.Changes)

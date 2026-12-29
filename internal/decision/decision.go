@@ -232,6 +232,13 @@ func (s State) WithoutTimers() State {
 	return s
 }
 
+// WithoutAnswers forgets which OOM kills were answered, so that recent ones are looked
+// at again. It is for answers that were only logged.
+func (s State) WithoutAnswers() State {
+	s.oomHandled = nil
+	return s
+}
+
 // Result is the outcome of one evaluation.
 type Result struct {
 	Changes []Change

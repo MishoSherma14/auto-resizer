@@ -73,6 +73,9 @@ func resources(cpu, memory string) corev1.ResourceList {
 	}
 }
 
+// policyName is the only name the CRD allows.
+const policyName = "default"
+
 var _ = Describe("ClusterAutoResize controller", func() {
 	var (
 		ns         string
@@ -100,7 +103,7 @@ var _ = Describe("ClusterAutoResize controller", func() {
 
 	createPolicy := func(mode autoscalev1.Mode) {
 		policy := &autoscalev1.ClusterAutoResize{
-			ObjectMeta: metav1.ObjectMeta{Name: "default"},
+			ObjectMeta: metav1.ObjectMeta{Name: policyName},
 			Spec: autoscalev1.ClusterAutoResizeSpec{
 				Mode:            mode,
 				MaxGrowthFactor: maxGrowthFactor,
@@ -179,7 +182,7 @@ var _ = Describe("ClusterAutoResize controller", func() {
 
 	reconcileFor := func(d time.Duration) {
 		for end := now.Add(d); ; now = now.Add(interval) {
-			res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "default"}})
+			res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: policyName}})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(res.RequeueAfter).To(Equal(interval))
 			if !now.Before(end) {
@@ -265,7 +268,7 @@ var _ = Describe("ClusterAutoResize controller", func() {
 	})
 
 	It("raises memory after an OOM kill without waiting for metrics", func() {
-		createPolicy(autoscalev1.ModeResize)
+		createPolicy(autoscalev1.ModeDryRun)
 		createWorkload(1, nil, nil)
 		metrics.usage = nil
 		var pod corev1.Pod
@@ -278,6 +281,14 @@ var _ = Describe("ClusterAutoResize controller", func() {
 		}}
 		Expect(k8sClient.Status().Update(ctx, &pod)).To(Succeed())
 		metrics.err = fmt.Errorf("metrics-server is down")
+		reconcileFor(time.Minute)
+		expectSize("500m", "1", "256Mi", "512Mi")
+
+		By("answering the kill that DryRun only logged, and answering it once")
+		var policy autoscalev1.ClusterAutoResize
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: policyName}, &policy)).To(Succeed())
+		policy.Spec.Mode = autoscalev1.ModeResize
+		Expect(k8sClient.Update(ctx, &policy)).To(Succeed())
 		reconcileFor(time.Minute)
 		expectSize("500m", "1", "384Mi", "768Mi")
 	})

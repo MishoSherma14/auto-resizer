@@ -130,12 +130,16 @@ var _ = Describe("auto-resize-controller", Ordered, func() {
 	})
 
 	It("rescues a container that is OOMKilled at startup", func() {
-		Eventually(func() []string {
-			return perPod("oom", "{.status.containerStatuses[0].ready} {.status.containerStatuses[0].state.running.startedAt}")
-		}).Should(And(HaveLen(1), HaveEach(HavePrefix("true "))))
-		Consistently(func() []string { return perPod("oom", "{.status.containerStatuses[0].ready}") }, "20s").Should(each("true"))
+		Eventually(logs).Should(MatchRegexp(`"msg":"Resized".*"pod":"oom-.*"cause":"OOMKilled"`))
+		// The container is briefly ready before each kill, so only a lasting run counts.
+		Eventually(func(g Gomega) {
+			started := perPod("oom", "{.status.containerStatuses[0].state.running.startedAt}")
+			g.Expect(started).To(HaveLen(1))
+			at, err := time.Parse(time.RFC3339, started[0])
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(time.Since(at)).To(BeNumerically(">", 20*time.Second))
+		}, "8m").Should(Succeed())
 		Expect(perPod("oom", specResources)).NotTo(each(`{"cpu":"50m","memory":"40Mi"}{"memory":"40Mi"}`))
-		Expect(logs()).To(MatchRegexp(`"msg":"Resized".*"pod":"oom-.*"cause":"OOMKilled"`))
 	})
 
 	It("raises maxReplicas once every pod is at its CPU cap", func() {
