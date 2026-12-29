@@ -54,7 +54,7 @@ Uninstalling stops the controller. Pods keep their current size until they are r
 0.1.0 had mandatory caps. Update the CRD first, and do not reuse the old values, which contain them:
 
 ```bash
-kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.com/MishoSherma14/auto-resizer/main/charts/auto-resizer/crds/autoscale.example.io_clusterautoresizes.yaml
+kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.com/MishoSherma14/auto-resizer/HEAD/charts/auto-resizer/crds/autoscale.example.io_clusterautoresizes.yaml
 ```
 
 ```bash
