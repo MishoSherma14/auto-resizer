@@ -36,7 +36,8 @@ spec:
         - --leader-elect
         - --health-probe-bind-address=:8081
         {{- if .Values.webhook.enabled }}
-        - --webhook-cert-dir=/certs
+        - --webhook-service={{ .Release.Namespace }}/{{ $name }}-webhook
+        - --webhook-configuration={{ $name }}
         {{- end }}
         ports:
         {{- if .Values.webhook.enabled }}
@@ -59,16 +60,6 @@ spec:
           capabilities:
             drop: [ALL]
         resources: {{- toYaml .Values.resources | nindent 10 }}
-        {{- if .Values.webhook.enabled }}
-        volumeMounts:
-        - name: certs
-          mountPath: /certs
-          readOnly: true
-      volumes:
-      - name: certs
-        secret:
-          secretName: {{ $name }}-webhook
-        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}
       {{- end }}

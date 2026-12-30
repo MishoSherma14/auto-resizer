@@ -224,3 +224,42 @@ func TestNoRoomForReplicas(t *testing.T) {
 		t.Fatalf("got %+v", res)
 	}
 }
+
+// tight has a limit far above its request on a node with little left: raising the request
+// is possible, raising the limit is not.
+func tight(free int64) Workload {
+	c := hotMemory(100*mi, 1024*mi, 0)
+	c.Usage = nil
+	w := onNode(workload(1, HPA{}, c), 4000, free)
+	w.Pods[0].SampleTime = time.Time{}
+	return w
+}
+
+func TestOOMKillWaitsForRoom(t *testing.T) {
+	w := tight(900 * mi)
+	largest, res, st := crash(w, State{}, t0, 6)
+	if largest != 100*mi || !hasNote(res, NoteNodeFull) || hasNote(res, NoteGrowthNoHelp) {
+		t.Fatalf("want nothing raised for lack of room, got %d Mi, %+v", largest/mi, res)
+	}
+	w.Free["n"][Memory] = 6000 * mi
+	res, _ = Evaluate(uncapped(), t0.Add(time.Minute), w, st)
+	if len(res.Changes) != 1 || res.Changes[0].To.Limit < 1536*mi || !res.Changes[0].OOMKilled {
+		t.Fatalf("want the last kill answered once there is room, got %+v", res)
+	}
+}
+
+func TestPodWithoutRoomIsRecreatedElsewhere(t *testing.T) {
+	w := tight(900 * mi)
+	c := &w.Pods[0].Containers[0]
+	c.KilledAtStartup, w.Pods[0].Down = true, true
+	_, _, st := crash(w, State{}, t0, 5)
+	res, st := Evaluate(uncapped(), t0.Add(time.Minute), w, st)
+	if len(res.Changes) != 0 || len(res.Recreate) != 1 || res.Recreate[0].To.Limit != 1536*mi || !hasNote(res, NoteNodeFull) {
+		t.Fatalf("want a new pod with 1536Mi, got %+v", res)
+	}
+	w.Free["n"][Memory] = 6000 * mi
+	res, _ = Evaluate(uncapped(), t0.Add(70*time.Second), w, st)
+	if len(res.Recreate) != 0 || len(res.Changes) != 1 {
+		t.Fatalf("want it raised in place once there is room, got %+v", res)
+	}
+}

@@ -17,10 +17,13 @@ limitations under the License.
 package main
 
 import (
+	"crypto/tls"
 	"flag"
 	"os"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
@@ -32,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	autoscalev1 "example.io/auto-resize-controller/api/v1"
+	"example.io/auto-resize-controller/internal/certs"
 	"example.io/auto-resize-controller/internal/controller"
 	webhookv1 "example.io/auto-resize-controller/internal/webhook/v1"
 )
@@ -48,16 +52,31 @@ func init() {
 }
 
 func main() {
-	var probeAddr, webhookCertDir string
+	var probeAddr, webhookService, webhookConfiguration string
 	var leaderElect bool
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&leaderElect, "leader-elect", false, "Ensure that only one replica is active.")
-	flag.StringVar(&webhookCertDir, "webhook-cert-dir", "",
-		"The directory with tls.crt and tls.key for the pod webhook. Without it the webhook is off and no pod is replaced.")
+	flag.StringVar(&webhookService, "webhook-service", "",
+		"The Service of the pod webhook, as namespace/name. Its certificate is kept in the Secret name-cert. "+
+			"Without it the webhook is off and no pod is replaced.")
+	flag.StringVar(&webhookConfiguration, "webhook-configuration", "",
+		"The MutatingWebhookConfiguration that has to trust the certificate.")
 	opts := zap.Options{}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	webhookOn := webhookService != ""
+	webhookNamespace, webhookName, ok := strings.Cut(webhookService, "/")
+	if webhookOn && (!ok || webhookConfiguration == "") {
+		setupLog.Error(nil, "--webhook-service must be namespace/name and needs --webhook-configuration")
+		os.Exit(1)
+	}
+	certificate := &certs.Manager{
+		Secret:        types.NamespacedName{Namespace: webhookNamespace, Name: webhookName + "-cert"},
+		Configuration: webhookConfiguration,
+		Host:          webhookName + "." + webhookNamespace + ".svc",
+	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme: scheme,
@@ -70,7 +89,9 @@ func main() {
 		// Every pod and ReplicaSet is cached; managedFields would be a large part of that.
 		Cache: cache.Options{DefaultTransform: cache.TransformStripManagedFields()},
 		// It listens only once a webhook is registered.
-		WebhookServer: webhook.NewServer(webhook.Options{CertDir: webhookCertDir}),
+		WebhookServer: webhook.NewServer(webhook.Options{
+			TLSOpts: []func(*tls.Config){func(c *tls.Config) { c.GetCertificate = certificate.GetCertificate }},
+		}),
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
@@ -80,12 +101,21 @@ func main() {
 	if err := (&controller.ClusterAutoResizeReconciler{
 		Client:        mgr.GetClient(),
 		MetricsReader: mgr.GetAPIReader(),
-		RecreatePods:  webhookCertDir != "",
+		RecreatePods:  webhookOn,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "clusterautoresize")
 		os.Exit(1)
 	}
-	if webhookCertDir != "" {
+	if webhookOn {
+		certificate.Reader, certificate.Writer = mgr.GetAPIReader(), mgr.GetClient()
+		if err := mgr.Add(certificate); err != nil {
+			setupLog.Error(err, "Failed to set up the webhook certificate")
+			os.Exit(1)
+		}
+		if err := mgr.AddReadyzCheck("certificate", certificate.Ready); err != nil {
+			setupLog.Error(err, "Failed to set up certificate ready check")
+			os.Exit(1)
+		}
 		if err := webhookv1.SetupPodWebhookWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to create webhook", "webhook", "Pod")
 			os.Exit(1)
