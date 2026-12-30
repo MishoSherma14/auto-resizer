@@ -1,30 +1,67 @@
 {{- if .Values.webhook.enabled -}}
 {{- $name := include "auto-resizer.name" . -}}
 {{- $service := printf "%s-webhook" $name -}}
-{{- $host := printf "%s.%s.svc" $service .Release.Namespace -}}
-{{- /* An upgrade keeps the certificate, so that running pods and the configuration agree. */ -}}
-{{- $old := (lookup "v1" "Secret" .Release.Namespace $service).data | default dict -}}
-{{- $ca := index $old "ca.crt" -}}
-{{- $crt := index $old "tls.crt" -}}
-{{- $key := index $old "tls.key" -}}
-{{- if not (and $ca $crt $key) -}}
-{{- $newCA := genCA $service 3650 -}}
-{{- $cert := genSignedCert $host nil (list $host) 3650 $newCA -}}
-{{- $ca = $newCA.Cert | b64enc -}}
-{{- $crt = $cert.Cert | b64enc -}}
-{{- $key = $cert.Key | b64enc -}}
-{{- end -}}
+# The controller fills in the certificate, and the caBundle below. It must not be generated
+# here: every rendering would yield a new one.
 apiVersion: v1
 kind: Secret
 metadata:
-  name: {{ $service }}
+  name: {{ $service }}-cert
   namespace: {{ .Release.Namespace }}
   labels: {{- include "auto-resizer.labels" . | nindent 4 }}
-type: kubernetes.io/tls
-data:
-  ca.crt: {{ $ca }}
-  tls.crt: {{ $crt }}
-  tls.key: {{ $key }}
+type: Opaque
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $service }}-cert
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "auto-resizer.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources: [secrets]
+  resourceNames: [{{ $service }}-cert]
+  verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $service }}-cert
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "auto-resizer.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $service }}-cert
+subjects:
+- kind: ServiceAccount
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $service }}
+  labels: {{- include "auto-resizer.labels" . | nindent 4 }}
+rules:
+- apiGroups: [admissionregistration.k8s.io]
+  resources: [mutatingwebhookconfigurations]
+  resourceNames: [{{ $name }}]
+  verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $service }}
+  labels: {{- include "auto-resizer.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $service }}
+subjects:
+- kind: ServiceAccount
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
 ---
 apiVersion: v1
 kind: Service
@@ -51,7 +88,6 @@ webhooks:
   failurePolicy: Ignore
   timeoutSeconds: 2
   clientConfig:
-    caBundle: {{ $ca }}
     service:
       name: {{ $service }}
       namespace: {{ .Release.Namespace }}

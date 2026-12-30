@@ -54,6 +54,8 @@ const (
 
 	// oomGrowPercent is the size after an OOM kill, in percent of the size before.
 	oomGrowPercent = 150
+	// minOOMGrowPercent: a limit raised by less than this would only end in another kill.
+	minOOMGrowPercent = 10
 	// oomRecent is how old an OOM kill may be and still be answered. It outlasts the
 	// longest crash-loop back-off, five minutes.
 	oomRecent = 10 * time.Minute
@@ -285,8 +287,19 @@ type oomRun struct {
 	// raisedAt is when memory was last raised.
 	raisedAt time.Time
 	gaveUp   bool
+	// raised is false if there was never room for a raise; short tells why.
+	raised bool
+	short  NoteCode
 	// atStartup means that every kill came within moments of the container's start.
 	atStartup bool
+}
+
+// failure is why the container is still OOMKilled.
+func (r oomRun) failure() NoteCode {
+	if r.raised {
+		return NoteGrowthNoHelp
+	}
+	return r.short
 }
 
 // scaleOut is the number of pods and their average CPU usage when maxReplicas was raised.
@@ -485,11 +498,20 @@ func (e *evaluation) memory(p *Pod, c *Container) {
 // of memory. Metrics often miss such a spike, and restarting at the same size would end
 // the same way. If the kills go on and nothing shows that the growth took effect, it is
 // taken back: it would only reserve memory that other workloads need.
+//
+// Without room for a larger limit nothing is raised, since a larger request alone does not
+// help. The kill stays unanswered until there is room. Kills at startup are counted even
+// so, because a new pod may find room on another node.
 func (e *evaluation) oomKill(p *Pod, c *Container) {
 	key := p.Name + "/" + c.Name
 	run := e.openRun(key, c)
+	retry := run.gaveUp && !run.raised && e.oomShortage(p, c) == ""
+	if retry {
+		delete(e.next.oomRuns, key)
+		run = oomRun{}
+	}
 	if run.gaveUp {
-		e.note(Note{Code: NoteGrowthNoHelp, Pod: p.Name, Container: c.Name, Resource: Memory})
+		e.note(Note{Code: run.failure(), Pod: p.Name, Container: c.Name, Resource: Memory})
 		e.replace(p, c, run)
 	}
 	if c.OOMKilledAt.IsZero() || e.now.Sub(c.OOMKilledAt) > oomRecent {
@@ -501,7 +523,7 @@ func (e *evaluation) oomKill(p *Pod, c *Container) {
 	if c.OOMKilledAt.After(e.next.oomLast[c.Name]) {
 		e.next.oomLast[c.Name] = c.OOMKilledAt
 	}
-	if e.prev.oomHandled[key].Equal(c.OOMKilledAt) {
+	if !retry && e.prev.oomHandled[key].Equal(c.OOMKilledAt) {
 		e.next.oomHandled[key] = c.OOMKilledAt
 		return
 	}
@@ -515,7 +537,7 @@ func (e *evaluation) oomKill(p *Pod, c *Container) {
 		run.gaveUp, run.killedAt = true, c.OOMKilledAt
 		run.atStartup = run.atStartup && c.KilledAtStartup
 		e.next.oomRuns[key] = run
-		e.note(Note{Code: NoteGrowthNoHelp, Pod: p.Name, Container: c.Name, Resource: Memory})
+		e.note(Note{Code: run.failure(), Pod: p.Name, Container: c.Name, Resource: Memory})
 		e.revert(p, c, run.before)
 		return
 	}
@@ -526,12 +548,20 @@ func (e *evaluation) oomKill(p *Pod, c *Container) {
 	if !e.managed(c, Memory) {
 		return
 	}
-	size, base := c.Current[Memory], c.Base[Memory]
-	want := mulDivCeil(size.Request, oomGrowPercent, 100)
-	if size.Limit > 0 && base.Limit > 0 {
-		// The limit is what was hit, so size the request for a limit half as large again.
-		limit := mulDivCeil(size.Limit, oomGrowPercent, 100)
-		want = max(size.Request+1, mulDivCeil(limit, base.Request, base.Limit))
+	size, want := c.Current[Memory], oomWant(c)
+	if code := e.oomShortage(p, c); code != "" {
+		e.note(Note{Code: code, Pod: p.Name, Container: c.Name, Resource: Memory})
+		if !c.KilledAtStartup {
+			delete(e.next.oomHandled, key)
+			return
+		}
+		if run.answers == 0 {
+			run.before, run.atStartup = size, true
+		}
+		run.answers++
+		run.killedAt, run.short = c.OOMKilledAt, code
+		e.next.oomRuns[key] = run
+		return
 	}
 	before := len(e.changes)
 	e.grow(p, c, Memory, want, want, max(size.Limit, size.Request))
@@ -546,9 +576,38 @@ func (e *evaluation) oomKill(p *Pod, c *Container) {
 		}
 		run.atStartup = run.atStartup && c.KilledAtStartup
 		run.answers++
-		run.killedAt, run.raisedAt = c.OOMKilledAt, e.now
+		run.killedAt, run.raisedAt, run.raised = c.OOMKilledAt, e.now, true
 		e.next.oomRuns[key] = run
 	}
+}
+
+// oomWant is the request that answers an OOM kill.
+func oomWant(c *Container) int64 {
+	size, base := c.Current[Memory], c.Base[Memory]
+	if size.Limit <= 0 || base.Limit <= 0 {
+		return mulDivCeil(size.Request, oomGrowPercent, 100)
+	}
+	// The limit is what was hit, so size the request for a limit half as large again.
+	limit := mulDivCeil(size.Limit, oomGrowPercent, 100)
+	return max(size.Request+1, mulDivCeil(limit, base.Request, base.Limit))
+}
+
+// oomShortage returns why the container's memory limit cannot be raised by a useful
+// amount, or nothing if it can.
+func (e *evaluation) oomShortage(p *Pod, c *Container) NoteCode {
+	size := c.Current[Memory]
+	if size.Limit <= 0 || c.RestartOnResize[Memory] {
+		return ""
+	}
+	to, _ := e.target(p, c, Memory, oomWant(c))
+	if !below(to.Limit, size.Limit, 100+minOOMGrowPercent) {
+		return ""
+	}
+	if free, ok := e.free[p.Node][Memory]; ok &&
+		below(size.Request+free-e.reserve(p.Node, Memory), size.Limit, 100+minOOMGrowPercent) {
+		return NoteNodeFull
+	}
+	return NoteAtCap
 }
 
 // openRun returns the container's series of unproven answers and keeps it for the next
@@ -751,7 +810,7 @@ func (e *evaluation) managed(c *Container, r Resource) bool {
 // grow raises the request to want, as far as the caps allow. need is the part of
 // want that the load asks for; falling short of it is reported.
 func (e *evaluation) grow(p *Pod, c *Container, r Resource, need, want, usage int64) {
-	from, base := c.Current[r], c.Base[r]
+	from := c.Current[r]
 	if want <= from.Request || p.ResizePending || !e.managed(c, r) {
 		return
 	}
@@ -760,6 +819,23 @@ func (e *evaluation) grow(p *Pod, c *Container, r Resource, need, want, usage in
 		return
 	}
 
+	to, ceiling := e.target(p, c, r, want)
+	if need > ceiling {
+		code := NoteAtCap
+		if ceiling == e.nodeCeiling(p, c, r) {
+			code = NoteNodeFull
+		}
+		e.note(Note{Code: code, Pod: p.Name, Container: c.Name, Resource: r})
+	}
+	if to.Request <= from.Request {
+		return
+	}
+	e.apply(p, c, r, to, usage)
+}
+
+// target returns the size that asking for want would lead to, and the most the request may be.
+func (e *evaluation) target(p *Pod, c *Container, r Resource, want int64) (to Size, ceiling int64) {
+	from, base := c.Current[r], c.Base[r]
 	limitBudget, budgeted := e.cfg.MaxPerPod[r]
 	if !budgeted {
 		limitBudget = math.MaxInt64
@@ -772,18 +848,10 @@ func (e *evaluation) grow(p *Pod, c *Container, r Resource, need, want, usage in
 			}
 		}
 	}
-	ceiling := e.ceiling(p, c, r)
-	if need > ceiling {
-		code := NoteAtCap
-		if ceiling == e.nodeCeiling(p, c, r) {
-			code = NoteNodeFull
-		}
-		e.note(Note{Code: code, Pod: p.Name, Container: c.Name, Resource: r})
-	}
-
-	to := Size{Request: min(roundUp(want, r), ceiling)}
+	ceiling = e.ceiling(p, c, r)
+	to = Size{Request: min(roundUp(want, r), ceiling)}
 	if to.Request <= from.Request {
-		return
+		return from, ceiling
 	}
 	switch {
 	case from.Limit == 0:
@@ -799,7 +867,7 @@ func (e *evaluation) grow(p *Pod, c *Container, r Resource, need, want, usage in
 		}
 		to.Limit = max(limit, from.Limit, to.Request)
 	}
-	e.apply(p, c, r, to, usage)
+	return to, ceiling
 }
 
 // recordUsage adds the busiest pod's usage to the history of every container.

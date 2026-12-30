@@ -110,6 +110,7 @@ Utilization is a percentage of the pod's current request. The cluster is evaluat
 | Replicas back at the original maximum or below for 30 minutes | `maxReplicas` returns to its original value |
 | Memory > 80% | That pod only, immediately: usage / 0.8, but at least +25% |
 | Container was OOMKilled | At once, even without metrics: request and limit +50%. Its memory does not shrink for 24 hours |
+| Container was OOMKilled, but its limit cannot be raised by at least 10% | Nothing, until there is room (`NodeFull`) or a higher cap (`AtCap`). If it is killed at startup, [a new pod](#containers-that-are-oomkilled-at-startup) may find room on another node |
 | Still OOMKilled after three raises, and no sign that they took effect | Memory goes back to its size before the first raise, and is left alone until the container has run for 10 minutes |
 | A quarter more replicas, but the CPU usage per pod did not drop | `maxReplicas` is not raised further, unless the load grows |
 | < 40% for 30 minutes | −20%, then another 30 minutes. Not below the manifest, unless optimization shows less is enough |
@@ -142,6 +143,8 @@ A container that dies within 10 seconds of every start cannot always be helped i
 **No active session is cut.** A pod is evicted only while it is not ready, none of its containers is running, sidecars included, and it waits in `CrashLoopBackOff`. The eviction names the exact version of the pod that was judged, so the API server refuses it if anything has changed since. A pod whose sidecar still runs is therefore never replaced. Only one pod per workload is replaced at a time, and only if a node has room outside its reserve.
 
 The size belongs to the ReplicaSet: a new rollout starts from its own manifest. If the webhook cannot be reached, pods start with the manifest's size (`failurePolicy: Ignore`). A ResourceQuota that is too small for the learned size keeps the new pod from being created. `--set webhook.enabled=false` turns all of this off. The Kustomize manifests do not include it.
+
+The controller makes the webhook's certificate itself and keeps it in the Secret `auto-resizer-webhook-cert`. The chart leaves that Secret and the `caBundle` empty, so nothing changes from one rendering to the next, for example with Argo CD.
 
 ## Optimization
 

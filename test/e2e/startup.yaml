@@ -1,0 +1,19 @@
+# Needs more memory at startup than three raises of its limit in place can give it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: startup
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: startup}}
+  template:
+    metadata: {labels: {app: startup}}
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+      - name: app
+        image: busybox:1.37
+        command: [awk, 'BEGIN { s = "x"; while (length(s) < 130000000) s = s s; system("sleep 1000000") }']
+        resources:
+          requests: {cpu: 50m, memory: 40Mi}
+          limits: {memory: 40Mi}
