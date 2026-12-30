@@ -339,7 +339,7 @@ var _ = Describe("ClusterAutoResize controller", func() {
 			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
 				Name: containerName, Image: containerName, ImageID: containerName,
 				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
-					Reason: oomKilled, ExitCode: 137, FinishedAt: metav1.NewTime(now),
+					Reason: oomKilled, ExitCode: 137, StartedAt: metav1.NewTime(now), FinishedAt: metav1.NewTime(now),
 				}},
 			}}
 			Expect(k8sClient.Status().Update(ctx, &pod)).To(Succeed())

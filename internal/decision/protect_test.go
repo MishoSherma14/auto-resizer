@@ -29,7 +29,7 @@ func crash(w Workload, st State, start time.Time, n int) (int64, Result, State) 
 	largest := c.Current[Memory].Request
 	for i := range n {
 		now := start.Add(time.Duration(i) * 10 * time.Second)
-		c.OOMKilledAt = now
+		c.OOMStartedAt, c.OOMKilledAt = now, now
 		res, st = Evaluate(uncapped(), now, w, st)
 		applyChanges(w, res)
 		largest = max(largest, c.Current[Memory].Request)
@@ -66,6 +66,34 @@ func TestUselessOOMGrowthIsTakenBack(t *testing.T) {
 	largest, res, _ = crash(w, st, t0.Add(time.Minute), 30)
 	if largest != 48*mi || !hasNote(res, NoteGrowthNoHelp) {
 		t.Fatalf("want no more growth, got %d Mi, %+v", largest/mi, res)
+	}
+}
+
+// Seen in the cluster: the third raise helped, but the kill before it was noticed only
+// afterwards, and the memory of a container that ran well was taken away.
+func TestMemoryOfARunningContainerIsNotTakenBack(t *testing.T) {
+	for name, set := range map[string]func(c *Container, now time.Time){
+		"the container runs":            func(c *Container, now time.Time) { c.OOMStartedAt, c.Running = now, true },
+		"killed one predates the raise": func(c *Container, _ time.Time) { c.OOMStartedAt = t0.Add(19 * time.Second) },
+	} {
+		w := crashing()
+		_, _, st := crash(w, State{}, t0, 3)
+		grown := w.Pods[0].Containers[0].Current[Memory]
+		now := t0.Add(25 * time.Second)
+		c := &w.Pods[0].Containers[0]
+		c.OOMKilledAt = now
+		set(c, now)
+		for range 100 {
+			var res Result
+			res, st = Evaluate(uncapped(), now, w, st)
+			if len(res.Changes) != 0 || hasNote(res, NoteGrowthNoHelp) {
+				t.Fatalf("%s: got %+v", name, res)
+			}
+			now = now.Add(5 * time.Second)
+		}
+		if c.Current[Memory] != grown {
+			t.Fatalf("%s: size changed", name)
+		}
 	}
 }
 

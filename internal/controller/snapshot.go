@@ -353,10 +353,10 @@ func snapshotPod(
 			usage[c.Name] = c.Usage
 		}
 	}
-	oomKills := map[string]*corev1.ContainerStateTerminated{}
+	oomKills, running := map[string]*corev1.ContainerStateTerminated{}, map[string]bool{}
 	for _, list := range [][]corev1.ContainerStatus{pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses} {
 		for _, s := range list {
-			oomKills[s.Name] = lastOOMKill(s)
+			oomKills[s.Name], running[s.Name] = lastOOMKill(s), s.State.Running != nil
 		}
 	}
 	base := map[string]corev1.ResourceRequirements{}
@@ -371,9 +371,10 @@ func snapshotPod(
 			Usage:           amounts(usage[c.Name]),
 			RestartOnResize: restartOnResize(c),
 			LearnedMemory:   learned[c.Name],
+			Running:         running[c.Name],
 		}
 		if kill := oomKills[c.Name]; kill != nil {
-			container.OOMKilledAt = kill.FinishedAt.Time
+			container.OOMKilledAt, container.OOMStartedAt = kill.FinishedAt.Time, kill.StartedAt.Time
 			container.KilledAtStartup = !kill.StartedAt.IsZero() && kill.FinishedAt.Sub(kill.StartedAt.Time) <= startupKill
 		}
 		out.Containers = append(out.Containers, container)

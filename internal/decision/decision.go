@@ -121,6 +121,10 @@ type Container struct {
 	RestartOnResize map[Resource]bool
 	// OOMKilledAt is when the container was last killed for lack of memory, if ever.
 	OOMKilledAt time.Time
+	// OOMStartedAt is when the container that was killed then had been started.
+	OOMStartedAt time.Time
+	// Running means that the container runs right now.
+	Running bool
 	// KilledAtStartup means that this kill came within moments of the container's start.
 	KilledAtStartup bool
 	// LearnedMemory is the memory request new pods start with instead of the manifest's.
@@ -278,6 +282,8 @@ type oomRun struct {
 	// before is the size to go back to.
 	before   Size
 	killedAt time.Time
+	// raisedAt is when memory was last raised.
+	raisedAt time.Time
 	gaveUp   bool
 	// atStartup means that every kill came within moments of the container's start.
 	atStartup bool
@@ -501,6 +507,11 @@ func (e *evaluation) oomKill(p *Pod, c *Container) {
 	}
 	if run.answers >= maxOOMAnswers {
 		e.next.oomHandled[key] = c.OOMKilledAt
+		// A container that was started before the last raise says nothing about it. And
+		// one that runs may run because of it: taking its memory away could kill it.
+		if c.Running || !c.OOMStartedAt.After(run.raisedAt) {
+			return
+		}
 		run.gaveUp, run.killedAt = true, c.OOMKilledAt
 		run.atStartup = run.atStartup && c.KilledAtStartup
 		e.next.oomRuns[key] = run
@@ -535,7 +546,7 @@ func (e *evaluation) oomKill(p *Pod, c *Container) {
 		}
 		run.atStartup = run.atStartup && c.KilledAtStartup
 		run.answers++
-		run.killedAt = c.OOMKilledAt
+		run.killedAt, run.raisedAt = c.OOMKilledAt, e.now
 		e.next.oomRuns[key] = run
 	}
 }
