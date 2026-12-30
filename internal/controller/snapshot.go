@@ -52,8 +52,15 @@ const (
 	// startupGrace is how long a pod that is not ready is presumed to be starting.
 	startupGrace = 5 * time.Minute
 
+	// startupKill is how soon after its start a container must die to count as killed at
+	// startup.
+	startupKill = 10 * time.Second
+
 	// defaultNodeReserve applies when the policy does not set nodeReservePercent.
 	defaultNodeReserve = 10
+
+	// oomKilled is the reason the kubelet gives for such a termination.
+	oomKilled = "OOMKilled"
 )
 
 // policyConfig validates what the CRD schema cannot express.
@@ -326,12 +333,17 @@ func freeByNode(nodes []corev1.Node, pods []corev1.Pod) map[string]map[decision.
 	return out
 }
 
-func snapshotPod(rs *appsv1.ReplicaSet, pod *corev1.Pod, m *metricsv1beta1.PodMetrics, now time.Time) decision.Pod {
+// snapshotPod takes what the rules need to know about a pod. learned is the memory
+// request that new pods of the ReplicaSet start with, by container.
+func snapshotPod(
+	rs *appsv1.ReplicaSet, pod *corev1.Pod, m *metricsv1beta1.PodMetrics, learned map[string]int64, now time.Time,
+) decision.Pod {
 	out := decision.Pod{
 		Name:          pod.Name,
 		Node:          pod.Spec.NodeName,
 		Initializing:  initializing(pod, now),
 		ResizePending: conditionTrue(pod, corev1.PodResizePending),
+		Down:          down(pod),
 		Guaranteed:    pod.Status.QOSClass == corev1.PodQOSGuaranteed,
 	}
 	usage := map[string]corev1.ResourceList{}
@@ -341,10 +353,10 @@ func snapshotPod(rs *appsv1.ReplicaSet, pod *corev1.Pod, m *metricsv1beta1.PodMe
 			usage[c.Name] = c.Usage
 		}
 	}
-	oomKills := map[string]time.Time{}
+	oomKills := map[string]*corev1.ContainerStateTerminated{}
 	for _, list := range [][]corev1.ContainerStatus{pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses} {
 		for _, s := range list {
-			oomKills[s.Name] = oomKilledAt(s)
+			oomKills[s.Name] = lastOOMKill(s)
 		}
 	}
 	base := map[string]corev1.ResourceRequirements{}
@@ -352,26 +364,52 @@ func snapshotPod(rs *appsv1.ReplicaSet, pod *corev1.Pod, m *metricsv1beta1.PodMe
 		base[c.Name] = c.Resources
 	}
 	for _, c := range longRunning(&pod.Spec) {
-		out.Containers = append(out.Containers, decision.Container{
+		container := decision.Container{
 			Name:            c.Name,
 			Current:         sizes(c.Resources),
 			Base:            sizes(base[c.Name]),
 			Usage:           amounts(usage[c.Name]),
 			RestartOnResize: restartOnResize(c),
-			OOMKilledAt:     oomKills[c.Name],
-		})
+			LearnedMemory:   learned[c.Name],
+		}
+		if kill := oomKills[c.Name]; kill != nil {
+			container.OOMKilledAt = kill.FinishedAt.Time
+			container.KilledAtStartup = !kill.StartedAt.IsZero() && kill.FinishedAt.Sub(kill.StartedAt.Time) <= startupKill
+		}
+		out.Containers = append(out.Containers, container)
 	}
 	return out
 }
 
-func oomKilledAt(s corev1.ContainerStatus) time.Time {
-	var at time.Time
+func lastOOMKill(s corev1.ContainerStatus) *corev1.ContainerStateTerminated {
+	var last *corev1.ContainerStateTerminated
 	for _, t := range []*corev1.ContainerStateTerminated{s.State.Terminated, s.LastTerminationState.Terminated} {
-		if t != nil && t.Reason == "OOMKilled" && t.FinishedAt.After(at) {
-			at = t.FinishedAt.Time
+		if t != nil && t.Reason == oomKilled && (last == nil || t.FinishedAt.After(last.FinishedAt.Time)) {
+			last = t
 		}
 	}
-	return at
+	return last
+}
+
+// down reports whether nobody can be connected to the pod: it is not ready, none of its
+// containers is running, sidecars and debug containers included, and one waits out a
+// crash-loop back-off, so it is not about to start either.
+func down(pod *corev1.Pod) bool {
+	if conditionTrue(pod, corev1.PodReady) || len(pod.Status.ContainerStatuses) == 0 {
+		return false
+	}
+	backingOff := false
+	for _, list := range [][]corev1.ContainerStatus{
+		pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses, pod.Status.EphemeralContainerStatuses,
+	} {
+		for _, s := range list {
+			if s.State.Running != nil {
+				return false
+			}
+			backingOff = backingOff || s.State.Waiting != nil && s.State.Waiting.Reason == "CrashLoopBackOff"
+		}
+	}
+	return backingOff
 }
 
 // longRunning returns the containers plus the sidecars, which are init containers

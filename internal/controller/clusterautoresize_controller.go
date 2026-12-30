@@ -54,6 +54,9 @@ type ClusterAutoResizeReconciler struct {
 	MetricsReader client.Reader
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+	// RecreatePods allows replacing pods that cannot be helped in place. It needs the pod
+	// webhook, which gives the new pod its size.
+	RecreatePods bool
 
 	workloads map[types.UID]*tracked
 }
@@ -66,6 +69,8 @@ type tracked struct {
 	// notes and dryRun hold what was already logged, so it is not repeated every tick.
 	notes  map[decision.Note]bool
 	dryRun map[changeKey]decision.Size
+	// evictedAt is when a pod was last evicted.
+	evictedAt time.Time
 }
 
 type changeKey struct {
@@ -79,6 +84,8 @@ type changeKey struct {
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods/resize,verbs=patch
+// +kubebuilder:rbac:groups="",resources=pods/eviction,verbs=create
+// +kubebuilder:rbac:groups=autoscale.example.io,resources=clusterautoresizes/status,verbs=patch
 // +kubebuilder:rbac:groups=metrics.k8s.io,resources=pods,verbs=get;list
 
 // Reconcile evaluates the whole cluster once and schedules the next evaluation.
@@ -103,7 +110,7 @@ func (r *ClusterAutoResizeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		log.Error(err, "Invalid policy, nothing is evaluated until it is fixed")
 		return ctrl.Result{}, nil
 	}
-	if err := r.evaluateCluster(ctx, policy.Spec, cfg); err != nil {
+	if err := r.evaluateCluster(ctx, &policy, cfg); err != nil {
 		// A gap breaks the "continuously above" evidence, so all timers start over.
 		// The usage history stays; it accounts for gaps itself.
 		for _, t := range r.workloads {
@@ -115,8 +122,9 @@ func (r *ClusterAutoResizeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 }
 
 func (r *ClusterAutoResizeReconciler) evaluateCluster(
-	ctx context.Context, spec autoscalev1.ClusterAutoResizeSpec, cfg decision.Config,
+	ctx context.Context, policy *autoscalev1.ClusterAutoResize, cfg decision.Config,
 ) error {
+	spec := policy.Spec
 	var replicaSets appsv1.ReplicaSetList
 	var pods corev1.PodList
 	var nodes corev1.NodeList
@@ -161,6 +169,7 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 	if r.Now != nil {
 		now = r.Now()
 	}
+	r.forgetLearned(ctx, policy, replicaSets.Items)
 	previous := r.workloads
 	r.workloads = map[types.UID]*tracked{}
 	for i := range replicaSets.Items {
@@ -174,10 +183,11 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 		}
 		w := decision.Workload{HPA: hpa.HPA, Free: free, Allocatable: allocatable}
 		live := map[string]*corev1.Pod{}
+		learned := learnedRequests(policy, rs.UID)
 		for _, pod := range podsByOwner[rs.UID] {
 			if resizable(pod) {
 				live[pod.Name] = pod
-				w.Pods = append(w.Pods, snapshotPod(rs, pod, metricsByPod[client.ObjectKeyFromObject(pod)], now))
+				w.Pods = append(w.Pods, snapshotPod(rs, pod, metricsByPod[client.ObjectKeyFromObject(pod)], learned, now))
 			}
 		}
 		if len(w.Pods) == 0 {
@@ -213,6 +223,12 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 			r.resize(logf.IntoContext(ctx, log), live, result.Changes)
 		} else {
 			t.reportDryRun(log, result.Changes)
+		}
+		if r.RecreatePods && !dryRun && len(result.Recreate) > 0 {
+			hasRoom := func(template *corev1.PodTemplateSpec) bool {
+				return roomForReplica(template, nodes.Items, free, max(cfg.NodeReservePercent, 1))
+			}
+			r.recreate(logf.IntoContext(ctx, log), policy, t, rs, podsByOwner[rs.UID], result.Recreate[0], hasRoom, now)
 		}
 	}
 	return nil

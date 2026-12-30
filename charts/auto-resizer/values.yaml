@@ -16,6 +16,12 @@ resources:
   limits:
     memory: 512Mi
 
+# Replaces pods that are OOMKilled at startup, which cannot be helped in place: they are
+# evicted and a webhook gives the new pod more memory. Only pods without any running
+# container are evicted, so no session is cut. With false nothing is ever evicted.
+webhook:
+  enabled: true
+
 nodeSelector: {}
 tolerations: []
 affinity: {}

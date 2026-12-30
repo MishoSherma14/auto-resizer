@@ -1,0 +1,78 @@
+{{- if .Values.webhook.enabled -}}
+{{- $name := include "auto-resizer.name" . -}}
+{{- $service := printf "%s-webhook" $name -}}
+{{- $host := printf "%s.%s.svc" $service .Release.Namespace -}}
+{{- /* An upgrade keeps the certificate, so that running pods and the configuration agree. */ -}}
+{{- $old := (lookup "v1" "Secret" .Release.Namespace $service).data | default dict -}}
+{{- $ca := index $old "ca.crt" -}}
+{{- $crt := index $old "tls.crt" -}}
+{{- $key := index $old "tls.key" -}}
+{{- if not (and $ca $crt $key) -}}
+{{- $newCA := genCA $service 3650 -}}
+{{- $cert := genSignedCert $host nil (list $host) 3650 $newCA -}}
+{{- $ca = $newCA.Cert | b64enc -}}
+{{- $crt = $cert.Cert | b64enc -}}
+{{- $key = $cert.Key | b64enc -}}
+{{- end -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $service }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "auto-resizer.labels" . | nindent 4 }}
+type: kubernetes.io/tls
+data:
+  ca.crt: {{ $ca }}
+  tls.crt: {{ $crt }}
+  tls.key: {{ $key }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $service }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "auto-resizer.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "auto-resizer.selector" . | nindent 4 }}
+  ports:
+  - port: 443
+    targetPort: webhook
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ $name }}
+  labels: {{- include "auto-resizer.labels" . | nindent 4 }}
+webhooks:
+- name: pods.autoscale.example.io
+  admissionReviewVersions: [v1]
+  sideEffects: None
+  # Without the webhook pods start with their manifest's size. It never blocks one.
+  failurePolicy: Ignore
+  timeoutSeconds: 2
+  clientConfig:
+    caBundle: {{ $ca }}
+    service:
+      name: {{ $service }}
+      namespace: {{ .Release.Namespace }}
+      path: /mutate--v1-pod
+  rules:
+  - apiGroups: [""]
+    apiVersions: [v1]
+    operations: [CREATE]
+    resources: [pods]
+    scope: Namespaced
+  matchConditions:
+  - name: owned-by-replicaset
+    expression: "has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(o, o.kind == 'ReplicaSet')"
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: NotIn
+      values: {{- prepend (.Values.policy.spec.excludeNamespaces | default list) .Release.Namespace | concat (list "kube-system" "kube-public" "kube-node-lease") | uniq | toYaml | nindent 6 }}
+    {{- if and .Values.policy.create .Values.policy.spec.includeNamespaces }}
+    - key: kubernetes.io/metadata.name
+      operator: In
+      values: {{- toYaml .Values.policy.spec.includeNamespaces | nindent 6 }}
+    {{- end }}
+{{- end }}

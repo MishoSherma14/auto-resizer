@@ -29,9 +29,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	autoscalev1 "example.io/auto-resize-controller/api/v1"
 	"example.io/auto-resize-controller/internal/controller"
+	webhookv1 "example.io/auto-resize-controller/internal/webhook/v1"
 )
 
 var (
@@ -46,10 +48,12 @@ func init() {
 }
 
 func main() {
-	var probeAddr string
+	var probeAddr, webhookCertDir string
 	var leaderElect bool
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&leaderElect, "leader-elect", false, "Ensure that only one replica is active.")
+	flag.StringVar(&webhookCertDir, "webhook-cert-dir", "",
+		"The directory with tls.crt and tls.key for the pod webhook. Without it the webhook is off and no pod is replaced.")
 	opts := zap.Options{}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -65,6 +69,8 @@ func main() {
 		LeaderElectionReleaseOnCancel: true,
 		// Every pod and ReplicaSet is cached; managedFields would be a large part of that.
 		Cache: cache.Options{DefaultTransform: cache.TransformStripManagedFields()},
+		// It listens only once a webhook is registered.
+		WebhookServer: webhook.NewServer(webhook.Options{CertDir: webhookCertDir}),
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
@@ -74,9 +80,20 @@ func main() {
 	if err := (&controller.ClusterAutoResizeReconciler{
 		Client:        mgr.GetClient(),
 		MetricsReader: mgr.GetAPIReader(),
+		RecreatePods:  webhookCertDir != "",
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "clusterautoresize")
 		os.Exit(1)
+	}
+	if webhookCertDir != "" {
+		if err := webhookv1.SetupPodWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "Pod")
+			os.Exit(1)
+		}
+		if err := mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
+			setupLog.Error(err, "Failed to set up webhook ready check")
+			os.Exit(1)
+		}
 	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")

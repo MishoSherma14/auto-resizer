@@ -121,6 +121,11 @@ type Container struct {
 	RestartOnResize map[Resource]bool
 	// OOMKilledAt is when the container was last killed for lack of memory, if ever.
 	OOMKilledAt time.Time
+	// KilledAtStartup means that this kill came within moments of the container's start.
+	KilledAtStartup bool
+	// LearnedMemory is the memory request new pods start with instead of the manifest's.
+	// Zero when nothing was learned.
+	LearnedMemory int64
 }
 
 // Pod is one running pod of a workload.
@@ -135,8 +140,11 @@ type Pod struct {
 	Initializing bool
 	// ResizePending means the node could not yet apply an earlier resize.
 	ResizePending bool
-	Guaranteed    bool
-	Containers    []Container
+	// Down means that no container of the pod is running and that it is waiting out a
+	// crash-loop back-off, so that nobody can be connected to it.
+	Down       bool
+	Guaranteed bool
+	Containers []Container
 }
 
 // HPA is the state of the HPA that scales the workload.
@@ -193,6 +201,15 @@ type Change struct {
 	OOMKilled bool
 	// Reverted means that earlier growth is taken back because it did not help.
 	Reverted bool
+}
+
+// Recreation is a pod that only a new pod with more memory can replace.
+type Recreation struct {
+	Pod       string
+	Container string
+	// Manifest and Failed are the memory the container should have had and the most
+	// memory it certainly had. To is the memory to try next, zero if a cap forbids more.
+	Manifest, Failed, To Size
 }
 
 // Grows reports whether the change is an increase.
@@ -262,6 +279,8 @@ type oomRun struct {
 	before   Size
 	killedAt time.Time
 	gaveUp   bool
+	// atStartup means that every kill came within moments of the container's start.
+	atStartup bool
 }
 
 // scaleOut is the number of pods and their average CPU usage when maxReplicas was raised.
@@ -291,6 +310,8 @@ type Result struct {
 	Notes   []Note
 	// HPA is empty when the HPA is to be left alone.
 	HPA HPAAction
+	// Recreate lists pods that cannot be helped in place.
+	Recreate []Recreation
 }
 
 type evaluation struct {
@@ -305,6 +326,8 @@ type evaluation struct {
 	notes   []Note
 	noted   map[Note]bool
 	action  HPAAction
+
+	recreate []Recreation
 	// answered marks containers whose memory was already raised for an OOM kill.
 	answered map[string]bool
 	// cappedSince is the sample time of the evidence that CPU is short although every
@@ -359,7 +382,7 @@ func Evaluate(cfg Config, now time.Time, w Workload, prev State) (Result, State)
 		}
 	}
 	e.replicas(pods)
-	return Result{Changes: e.changes, Notes: e.notes, HPA: e.action}, e.next
+	return Result{Changes: e.changes, Notes: e.notes, HPA: e.action, Recreate: e.recreate}, e.next
 }
 
 func (e *evaluation) cpu(all []Pod, fresh []*Pod, name string) {
@@ -461,6 +484,7 @@ func (e *evaluation) oomKill(p *Pod, c *Container) {
 	run := e.openRun(key, c)
 	if run.gaveUp {
 		e.note(Note{Code: NoteGrowthNoHelp, Pod: p.Name, Container: c.Name, Resource: Memory})
+		e.replace(p, c, run)
 	}
 	if c.OOMKilledAt.IsZero() || e.now.Sub(c.OOMKilledAt) > oomRecent {
 		return
@@ -478,6 +502,7 @@ func (e *evaluation) oomKill(p *Pod, c *Container) {
 	if run.answers >= maxOOMAnswers {
 		e.next.oomHandled[key] = c.OOMKilledAt
 		run.gaveUp, run.killedAt = true, c.OOMKilledAt
+		run.atStartup = run.atStartup && c.KilledAtStartup
 		e.next.oomRuns[key] = run
 		e.note(Note{Code: NoteGrowthNoHelp, Pod: p.Name, Container: c.Name, Resource: Memory})
 		e.revert(p, c, run.before)
@@ -506,8 +531,9 @@ func (e *evaluation) oomKill(p *Pod, c *Container) {
 	}
 	if grown || run.answers > 0 {
 		if run.answers == 0 {
-			run.before = size
+			run.before, run.atStartup = size, true
 		}
+		run.atStartup = run.atStartup && c.KilledAtStartup
 		run.answers++
 		run.killedAt = c.OOMKilledAt
 		e.next.oomRuns[key] = run
@@ -532,6 +558,32 @@ func (e *evaluation) openRun(key string, c *Container) oomRun {
 	}
 	e.next.oomRuns[key] = run
 	return run
+}
+
+// replace proposes a new pod with half as much memory again. The new size takes effect
+// there, because the pod's cgroup is created with it. Only a pod that is down is replaced:
+// it serves nobody, so no session is cut.
+func (e *evaluation) replace(p *Pod, c *Container, run oomRun) {
+	base := c.Base[Memory]
+	if !run.atStartup || !p.Down || base.Limit <= 0 || run.before.Limit <= 0 || c.RestartOnResize[Memory] {
+		return
+	}
+	limit := roundUp(mulDivCeil(run.before.Limit, oomGrowPercent, 100), Memory)
+	to := Size{Limit: limit, Request: min(roundUp(mulDivCeil(limit, base.Request, base.Limit), Memory), limit)}
+	if f := e.cfg.MaxGrowthFactor; f > 0 && to.Request > mulDivCeil(base.Request, f, 1) {
+		to = Size{}
+	}
+	if budget, ok := e.cfg.MaxPerPod[Memory]; ok {
+		for i := range p.Containers {
+			if o := &p.Containers[i]; o.Name != c.Name {
+				budget -= max(o.Current[Memory].Request, o.Current[Memory].Limit)
+			}
+		}
+		if to.Limit > budget {
+			to = Size{}
+		}
+	}
+	e.recreate = append(e.recreate, Recreation{Pod: p.Name, Container: c.Name, Manifest: base, Failed: run.before, To: to})
 }
 
 // revert takes memory back to an earlier, smaller size.
@@ -765,6 +817,9 @@ func (e *evaluation) recordUsage(fresh []*Pod) {
 // full window of history shows that the container needs less.
 func (e *evaluation) floor(p *Pod, c *Container, r Resource) int64 {
 	base := c.Base[r]
+	if r == Memory && c.LearnedMemory > 0 {
+		return max(base.Request, c.LearnedMemory) // With less it cannot even start.
+	}
 	if e.cfg.OptimizeWindow <= 0 || c.RestartOnResize[r] {
 		return base.Request
 	}

@@ -22,8 +22,8 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          ClusterAutoResize is the single, cluster-wide policy object. It has no status:
-          decisions are reported in the controller's log.
+          ClusterAutoResize is the single, cluster-wide policy object. Decisions are reported in
+          the controller's log; the status holds only what has to survive a restart.
         properties:
           apiVersion:
             description: |-
@@ -165,6 +165,58 @@ spec:
                 minimum: 50
                 type: integer
             type: object
+          status:
+            description: status holds the learned sizes
+            properties:
+              learned:
+                description: learned sizes are applied by the pod webhook.
+                items:
+                  description: |-
+                    LearnedSize is the memory that new pods of one ReplicaSet start with, because its
+                    containers are OOMKilled at startup with what the manifest gives them.
+                  properties:
+                    attempts:
+                      description: attempts is how many sizes were tried.
+                      format: int32
+                      type: integer
+                    container:
+                      type: string
+                    exhausted:
+                      description: exhausted means that no size helped. It is no longer
+                        applied.
+                      type: boolean
+                    memoryLimit:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    memoryRequest:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    namespace:
+                      type: string
+                    replicaSet:
+                      type: string
+                    uid:
+                      description: uid is the ReplicaSet's. A new rollout has a new
+                        one and starts from its manifest.
+                      type: string
+                  required:
+                  - attempts
+                  - container
+                  - memoryLimit
+                  - memoryRequest
+                  - namespace
+                  - replicaSet
+                  - uid
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
+            type: object
         required:
         - spec
         type: object
@@ -173,4 +225,5 @@ spec:
           rule: self.metadata.name == 'default'
     served: true
     storage: true
-    subresources: {}
+    subresources:
+      status: {}

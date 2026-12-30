@@ -14,7 +14,7 @@ It works on its own and alongside your HPAs, in this order:
 
 There are no fixed size or replica limits: a workload gets what it needs, as long as the cluster has it. Growth never uses the last 10% of a node, and growth that does not help is stopped or taken back, so that one workload does not harm the others.
 
-**Status: stage 1 (MVP).** The webhook (stage 2) and eviction and Slack notifications (stage 3) do not exist yet.
+**Status: stage 1 (MVP).** The webhook and eviction exist only for [containers that cannot start](#containers-that-are-oomkilled-at-startup). Starting every pod at its learned size (stage 2), moving pods off full nodes and Slack notifications (stage 3) do not exist yet.
 
 ## Requirements
 
@@ -48,6 +48,20 @@ helm uninstall auto-resizer --namespace auto-resizer
 ```
 
 Uninstalling stops the controller. Pods keep their current size until they are recreated, and an HPA maximum that was raised stays raised: its previous value is in the annotation `autoscale.example.io/original-max-replicas`. Helm neither upgrades nor deletes the CRD.
+
+### Upgrading from 0.2.0
+
+Helm does not upgrade CRDs, and learned sizes are stored in a new field. Update the CRD first:
+
+```bash
+kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.com/MishoSherma14/auto-resizer/HEAD/charts/auto-resizer/crds/autoscale.example.io_clusterautoresizes.yaml
+```
+
+```bash
+helm upgrade auto-resizer oci://ghcr.io/mishosherma14/charts/auto-resizer --namespace auto-resizer --reset-then-reuse-values
+```
+
+Use `--reset-then-reuse-values` rather than `--reuse-values`, which leaves out the settings that are new in this version.
 
 ### Upgrading from 0.1.0
 
@@ -116,6 +130,19 @@ Example: 4 pods with a 500m request each use 800m while the HPA is at its maximu
 - **Memory limits.** A raised memory limit never lets a pod use more than its request plus what is free on the node outside the reserve.
 - **Did it help?** Memory raised for OOM kills is taken back if the kills go on (`GrowthDidNotHelp`). More replicas are no longer added if they do not lower the usage per pod (`ReplicasDidNotHelp`).
 
+## Containers that are OOMKilled at startup
+
+A container that dies within 10 seconds of every start cannot always be helped in place. Seen on Kubernetes 1.35.5: when it is resized between two crashes, the kubelet reports the new limit, but the pod's cgroup keeps the old one. Such a pod has to be replaced by one that starts with more memory:
+
+1. After three raises in place that did not help, the controller records a size with 50% more memory in the status of the `ClusterAutoResize` object.
+2. It evicts the pod. PodDisruptionBudgets are respected.
+3. The ReplicaSet creates a new pod, and the webhook gives it the learned size. The Deployment and the ReplicaSet are not changed.
+4. If the new pod dies the same way, the next size is tried, up to four times (about five times the manifest's memory). After that new pods start at the manifest's size again.
+
+**No active session is cut.** A pod is evicted only while it is not ready, none of its containers is running, sidecars included, and it waits in `CrashLoopBackOff`. The eviction names the exact version of the pod that was judged, so the API server refuses it if anything has changed since. A pod whose sidecar still runs is therefore never replaced; raise the memory in its manifest. Only one pod per workload is replaced at a time, and only if a node has room outside its reserve.
+
+The size belongs to the ReplicaSet: a new rollout starts from its own manifest. If the webhook cannot be reached, pods start with the manifest's size (`failurePolicy: Ignore`). A ResourceQuota that is too small for the learned size keeps the new pod from being created. `--set webhook.enabled=false` turns all of this off. The Kustomize manifests do not include it.
+
 ## Optimization
 
 When a manifest asks for too much, the controller lowers the request below it, based on what the workload really used:
@@ -170,7 +197,7 @@ To opt a workload out, annotate its Deployment with `autoscale.example.io/enable
 - A new pod starts at its manifest size and is resized only after it shows load. The stage 2 webhook will change that.
 - When a node is full, a pod on it stops growing. With an HPA new replicas take the load; without one, nothing moves the pod to another node before stage 3.
 
-- **A container that is OOMKilled within moments of starting may not be rescued.** Seen on Kubernetes 1.35.5: when a container is resized between two crashes, the kubelet reports the new limit, but the pod's cgroup keeps the old one. The controller then takes the growth back and logs `GrowthDidNotHelp`. Raise the memory in the manifest.
+- A container that is OOMKilled at startup next to a running sidecar is not rescued, because replacing the pod could cut the sidecar's connections.
 
 ## Troubleshooting
 
