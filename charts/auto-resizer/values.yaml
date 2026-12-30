@@ -16,6 +16,12 @@ resources:
   limits:
     memory: 512Mi
 
+# Replaces pods that are OOMKilled at startup, which cannot be helped in place: they are
+# evicted and a webhook gives the new pod more memory. Only pods without any running
+# container are evicted, so no session is cut. With false nothing is ever evicted.
+webhook:
+  enabled: true
+
 nodeSelector: {}
 tolerations: []
 affinity: {}
@@ -30,7 +36,9 @@ policy:
     targetUtilization: 80
     scaleUpAfter: 30s
     scaleDownAfter: 30m
-    # Growth is limited only by the room on the nodes. Optional caps:
+    # Growth is limited only by the room on the nodes, of which 10% always stay free for
+    # other pods. Optional settings:
+    # nodeReservePercent: 10  # 0 to 50. 0 lets pods fill a node completely.
     # maxPerPod: {cpu: "4", memory: 8Gi}
     # maxGrowthFactor: 4      # Request, as a multiple of the manifest.
     # maxReplicasFactor: 2    # HPA maxReplicas, as a multiple. 1 leaves HPAs alone.

@@ -21,12 +21,15 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	resourcehelper "k8s.io/component-helpers/resource"
+	schedulinghelper "k8s.io/component-helpers/scheduling/corev1"
+	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
 
 	autoscalev1 "example.io/auto-resize-controller/api/v1"
@@ -48,6 +51,16 @@ const (
 
 	// startupGrace is how long a pod that is not ready is presumed to be starting.
 	startupGrace = 5 * time.Minute
+
+	// startupKill is how soon after its start a container must die to count as killed at
+	// startup.
+	startupKill = 10 * time.Second
+
+	// defaultNodeReserve applies when the policy does not set nodeReservePercent.
+	defaultNodeReserve = 10
+
+	// oomKilled is the reason the kubelet gives for such a termination.
+	oomKilled = "OOMKilled"
 )
 
 // policyConfig validates what the CRD schema cannot express.
@@ -58,6 +71,11 @@ func policyConfig(spec autoscalev1.ClusterAutoResizeSpec) (decision.Config, erro
 		ScaleDownAfter:    30 * time.Minute,
 		MaxPerPod:         map[decision.Resource]int64{},
 		MaxSampleAge:      maxSampleAge,
+
+		NodeReservePercent: defaultNodeReserve,
+	}
+	if spec.NodeReservePercent != nil {
+		cfg.NodeReservePercent = int64(*spec.NodeReservePercent)
 	}
 	if m := spec.MaxPerPod; m != nil {
 		if m.CPU != nil {
@@ -242,6 +260,58 @@ func resizable(pod *corev1.Pod) bool {
 		pod.Spec.Resources == nil // Pod-level resources follow different resize rules.
 }
 
+func allocatableByNode(nodes []corev1.Node) map[string]map[decision.Resource]int64 {
+	out := make(map[string]map[decision.Resource]int64, len(nodes))
+	for i := range nodes {
+		out[nodes[i].Name] = amounts(nodes[i].Status.Allocatable)
+	}
+	return out
+}
+
+// roomForReplica reports whether some node that may run the pod can take one more
+// without using its reserve. A replica that only fits into the reserve would leave no
+// room for the pods of others.
+func roomForReplica(
+	template *corev1.PodTemplateSpec, nodes []corev1.Node, free map[string]map[decision.Resource]int64, reservePercent int64,
+) bool {
+	if reservePercent <= 0 {
+		return true
+	}
+	pod := &corev1.Pod{ObjectMeta: template.ObjectMeta, Spec: template.Spec}
+	need := amounts(resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{}))
+	affinity := nodeaffinity.GetRequiredNodeAffinity(pod)
+	for i := range nodes {
+		n := &nodes[i]
+		if n.Spec.Unschedulable || !nodeReady(n) {
+			continue
+		}
+		if _, repelled := schedulinghelper.FindMatchingUntoleratedTaint(logr.Discard(), n.Spec.Taints, pod.Spec.Tolerations,
+			func(t *corev1.Taint) bool { return t.Effect != corev1.TaintEffectPreferNoSchedule }, false); repelled {
+			continue
+		}
+		if ok, err := affinity.Match(n); err != nil || !ok {
+			continue
+		}
+		size, fits := amounts(n.Status.Allocatable), true
+		for _, r := range []decision.Resource{decision.CPU, decision.Memory} {
+			fits = fits && free[n.Name][r]-size[r]*reservePercent/100 >= need[r]
+		}
+		if fits {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeReady(n *corev1.Node) bool {
+	for _, c := range n.Status.Conditions {
+		if c.Type == corev1.NodeReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
 // freeByNode returns what each node could still give: allocatable minus the requests of
 // every pod on it, the way the scheduler and the kubelet count them.
 func freeByNode(nodes []corev1.Node, pods []corev1.Pod) map[string]map[decision.Resource]int64 {
@@ -263,12 +333,17 @@ func freeByNode(nodes []corev1.Node, pods []corev1.Pod) map[string]map[decision.
 	return out
 }
 
-func snapshotPod(rs *appsv1.ReplicaSet, pod *corev1.Pod, m *metricsv1beta1.PodMetrics, now time.Time) decision.Pod {
+// snapshotPod takes what the rules need to know about a pod. learned is the memory
+// request that new pods of the ReplicaSet start with, by container.
+func snapshotPod(
+	rs *appsv1.ReplicaSet, pod *corev1.Pod, m *metricsv1beta1.PodMetrics, learned map[string]int64, now time.Time,
+) decision.Pod {
 	out := decision.Pod{
 		Name:          pod.Name,
 		Node:          pod.Spec.NodeName,
 		Initializing:  initializing(pod, now),
 		ResizePending: conditionTrue(pod, corev1.PodResizePending),
+		Down:          down(pod),
 		Guaranteed:    pod.Status.QOSClass == corev1.PodQOSGuaranteed,
 	}
 	usage := map[string]corev1.ResourceList{}
@@ -278,10 +353,10 @@ func snapshotPod(rs *appsv1.ReplicaSet, pod *corev1.Pod, m *metricsv1beta1.PodMe
 			usage[c.Name] = c.Usage
 		}
 	}
-	oomKills := map[string]time.Time{}
+	oomKills, running := map[string]*corev1.ContainerStateTerminated{}, map[string]bool{}
 	for _, list := range [][]corev1.ContainerStatus{pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses} {
 		for _, s := range list {
-			oomKills[s.Name] = oomKilledAt(s)
+			oomKills[s.Name], running[s.Name] = lastOOMKill(s), s.State.Running != nil
 		}
 	}
 	base := map[string]corev1.ResourceRequirements{}
@@ -289,26 +364,53 @@ func snapshotPod(rs *appsv1.ReplicaSet, pod *corev1.Pod, m *metricsv1beta1.PodMe
 		base[c.Name] = c.Resources
 	}
 	for _, c := range longRunning(&pod.Spec) {
-		out.Containers = append(out.Containers, decision.Container{
+		container := decision.Container{
 			Name:            c.Name,
 			Current:         sizes(c.Resources),
 			Base:            sizes(base[c.Name]),
 			Usage:           amounts(usage[c.Name]),
 			RestartOnResize: restartOnResize(c),
-			OOMKilledAt:     oomKills[c.Name],
-		})
+			LearnedMemory:   learned[c.Name],
+			Running:         running[c.Name],
+		}
+		if kill := oomKills[c.Name]; kill != nil {
+			container.OOMKilledAt, container.OOMStartedAt = kill.FinishedAt.Time, kill.StartedAt.Time
+			container.KilledAtStartup = !kill.StartedAt.IsZero() && kill.FinishedAt.Sub(kill.StartedAt.Time) <= startupKill
+		}
+		out.Containers = append(out.Containers, container)
 	}
 	return out
 }
 
-func oomKilledAt(s corev1.ContainerStatus) time.Time {
-	var at time.Time
+func lastOOMKill(s corev1.ContainerStatus) *corev1.ContainerStateTerminated {
+	var last *corev1.ContainerStateTerminated
 	for _, t := range []*corev1.ContainerStateTerminated{s.State.Terminated, s.LastTerminationState.Terminated} {
-		if t != nil && t.Reason == "OOMKilled" && t.FinishedAt.After(at) {
-			at = t.FinishedAt.Time
+		if t != nil && t.Reason == oomKilled && (last == nil || t.FinishedAt.After(last.FinishedAt.Time)) {
+			last = t
 		}
 	}
-	return at
+	return last
+}
+
+// down reports whether nobody can be connected to the pod: it is not ready, none of its
+// containers is running, sidecars and debug containers included, and one waits out a
+// crash-loop back-off, so it is not about to start either.
+func down(pod *corev1.Pod) bool {
+	if conditionTrue(pod, corev1.PodReady) || len(pod.Status.ContainerStatuses) == 0 {
+		return false
+	}
+	backingOff := false
+	for _, list := range [][]corev1.ContainerStatus{
+		pod.Status.ContainerStatuses, pod.Status.InitContainerStatuses, pod.Status.EphemeralContainerStatuses,
+	} {
+		for _, s := range list {
+			if s.State.Running != nil {
+				return false
+			}
+			backingOff = backingOff || s.State.Waiting != nil && s.State.Waiting.Reason == "CrashLoopBackOff"
+		}
+	}
+	return backingOff
 }
 
 // longRunning returns the containers plus the sidecars, which are init containers

@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Mode selects whether decisions are applied. The controller acts on its own by default.
@@ -113,6 +114,15 @@ type ClusterAutoResizeSpec struct {
 	// +optional
 	MaxReplicasFactor *int32 `json:"maxReplicasFactor,omitempty"`
 
+	// nodeReservePercent is the share of each node's allocatable CPU and memory that
+	// growing pods never take, so that other pods can still be started there. An HPA's
+	// maxReplicas is not raised either when only the reserve is left. 10 when omitted,
+	// 0 turns it off.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=50
+	// +optional
+	NodeReservePercent *int32 `json:"nodeReservePercent,omitempty"`
+
 	// optimize lowers oversized requests below the manifest. Off when omitted.
 	// +optional
 	Optimize *Optimize `json:"optimize,omitempty"`
@@ -129,13 +139,46 @@ type ClusterAutoResizeSpec struct {
 	ExcludeNamespaces []string `json:"excludeNamespaces,omitempty"`
 }
 
+// LearnedSize is the memory that new pods of one ReplicaSet start with, because its
+// containers are OOMKilled at startup with what the manifest gives them.
+type LearnedSize struct {
+	// +required
+	Namespace string `json:"namespace"`
+	// +required
+	ReplicaSet string `json:"replicaSet"`
+	// uid is the ReplicaSet's. A new rollout has a new one and starts from its manifest.
+	// +required
+	UID types.UID `json:"uid"`
+	// +required
+	Container string `json:"container"`
+	// +required
+	MemoryRequest resource.Quantity `json:"memoryRequest"`
+	// +required
+	MemoryLimit resource.Quantity `json:"memoryLimit"`
+	// attempts is how many sizes were tried.
+	// +required
+	Attempts int32 `json:"attempts"`
+	// exhausted means that no size helped. It is no longer applied.
+	// +optional
+	Exhausted bool `json:"exhausted,omitempty"`
+}
+
+// ClusterAutoResizeStatus is what the controller has to remember across restarts.
+type ClusterAutoResizeStatus struct {
+	// learned sizes are applied by the pod webhook.
+	// +listType=atomic
+	// +optional
+	Learned []LearnedSize `json:"learned,omitempty"`
+}
+
 // +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster
 // +kubebuilder:validation:XValidation:rule="self.metadata.name == 'default'",message="only one ClusterAutoResize may exist, named default"
 // +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.spec.mode`
 
-// ClusterAutoResize is the single, cluster-wide policy object. It has no status:
-// decisions are reported in the controller's log.
+// ClusterAutoResize is the single, cluster-wide policy object. Decisions are reported in
+// the controller's log; the status holds only what has to survive a restart.
 type ClusterAutoResize struct {
 	metav1.TypeMeta `json:",inline"`
 
@@ -146,6 +189,10 @@ type ClusterAutoResize struct {
 	// spec defines the desired state of ClusterAutoResize
 	// +required
 	Spec ClusterAutoResizeSpec `json:"spec"`
+
+	// status holds the learned sizes
+	// +optional
+	Status ClusterAutoResizeStatus `json:"status,omitzero"`
 }
 
 // +kubebuilder:object:root=true

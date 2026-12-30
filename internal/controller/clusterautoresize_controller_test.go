@@ -35,11 +35,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	autoscalev1 "example.io/auto-resize-controller/api/v1"
+	"example.io/auto-resize-controller/internal/decision"
 )
 
 const (
 	containerName  = "app"
 	deploymentName = "web"
+	sidecarName    = "side"
+	podName        = "web-1-0" // The first pod of createWorkload.
 )
 
 // fakeMetrics stands in for metrics-server, which envtest does not run.
@@ -272,11 +275,11 @@ var _ = Describe("ClusterAutoResize controller", func() {
 		createWorkload(1, nil, nil)
 		metrics.usage = nil
 		var pod corev1.Pod
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "web-1-0"}, &pod)).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: podName}, &pod)).To(Succeed())
 		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
 			Name: containerName, Image: containerName, ImageID: containerName, RestartCount: 1,
 			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
-				Reason: "OOMKilled", ExitCode: 137, FinishedAt: metav1.NewTime(now.Add(-time.Second)),
+				Reason: oomKilled, ExitCode: 137, FinishedAt: metav1.NewTime(now.Add(-time.Second)),
 			}},
 		}}
 		Expect(k8sClient.Status().Update(ctx, &pod)).To(Succeed())
@@ -293,11 +296,34 @@ var _ = Describe("ClusterAutoResize controller", func() {
 		expectSize("500m", "1", "384Mi", "768Mi")
 	})
 
+	It("does not claim in DryRun that raising memory did not help", func() {
+		createPolicy(autoscalev1.ModeDryRun)
+		createWorkload(1, nil, nil)
+		for range 6 {
+			var pod corev1.Pod
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: podName}, &pod)).To(Succeed())
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+				Name: containerName, Image: containerName, ImageID: containerName, RestartCount: 1,
+				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					Reason: oomKilled, ExitCode: 137, StartedAt: metav1.NewTime(now), FinishedAt: metav1.NewTime(now),
+				}},
+			}}
+			Expect(k8sClient.Status().Update(ctx, &pod)).To(Succeed())
+			reconcileFor(20 * time.Second)
+			for _, t := range reconciler.workloads {
+				for n := range t.notes {
+					Expect(n.Code).NotTo(Equal(decision.NoteGrowthNoHelp))
+				}
+			}
+		}
+		expectSize("500m", "1", "256Mi", "512Mi")
+	})
+
 	It("grows past any fixed size, but not past the node", func() {
 		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "small"}}
 		Expect(k8sClient.Create(ctx, node)).To(Succeed())
 		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, node)).To(Succeed()) })
-		node.Status.Allocatable = resources("16", "8Gi")
+		node.Status.Allocatable = resources("16", "8Gi") // 10% stay free for others.
 		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
 
 		createPolicy(autoscalev1.ModeResize)
@@ -310,10 +336,192 @@ var _ = Describe("ClusterAutoResize controller", func() {
 		}
 		now = now.Add(interval)
 		reconcileFor(0)
-		expectSize("16", "32", "256Mi", "512Mi")
+		expectSize("14400m", "28800m", "256Mi", "512Mi")
+	})
+
+	// createNode adds a ready node that takes new replicas.
+	createNode := func(name string, allocatable corev1.ResourceList) {
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		Expect(k8sClient.Create(ctx, node)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, node)).To(Succeed()) })
+		// The API server taints new nodes until they are ready.
+		node.Spec.Taints = nil
+		Expect(k8sClient.Update(ctx, node)).To(Succeed())
+		node.Status.Allocatable = allocatable
+		node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+		Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+	}
+
+	It("takes memory back when raising it does not stop the OOM kills", func() {
+		createPolicy(autoscalev1.ModeResize)
+		createWorkload(1, nil, nil)
+		metrics.usage = nil
+		kill := func() {
+			GinkgoHelper()
+			var pod corev1.Pod
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: podName}, &pod)).To(Succeed())
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+				Name: containerName, Image: containerName, ImageID: containerName,
+				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					Reason: oomKilled, ExitCode: 137, StartedAt: metav1.NewTime(now), FinishedAt: metav1.NewTime(now),
+				}},
+			}}
+			Expect(k8sClient.Status().Update(ctx, &pod)).To(Succeed())
+			reconcileFor(0)
+			now = now.Add(10 * time.Second)
+		}
+		kill()
+		kill()
+		kill()
+		expectSize("500m", "1", "864Mi", "1728Mi")
+		for range 5 {
+			kill()
+			expectSize("500m", "1", "256Mi", "512Mi")
+		}
+	})
+
+	Describe("a container that is OOMKilled at startup", func() {
+		// crashLoop plays a kubelet whose pod is killed again on every start and then waits.
+		crashLoop := func(change func(*corev1.Pod)) {
+			GinkgoHelper()
+			for range 4 {
+				var pod corev1.Pod
+				Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: podName}, &pod)).To(Succeed())
+				pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name: containerName, Image: containerName, ImageID: containerName,
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+					LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+						Reason: oomKilled, ExitCode: 137,
+						StartedAt: metav1.NewTime(now.Add(-time.Second)), FinishedAt: metav1.NewTime(now),
+					}},
+				}}
+				if change != nil {
+					change(&pod)
+				}
+				Expect(k8sClient.Status().Update(ctx, &pod)).To(Succeed())
+				reconcileFor(0)
+				now = now.Add(10 * time.Second)
+			}
+		}
+		podExists := func() bool {
+			GinkgoHelper()
+			var pod corev1.Pod
+			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: podName}, &pod)
+			Expect(client.IgnoreNotFound(err)).To(Succeed())
+			return err == nil && pod.DeletionTimestamp == nil
+		}
+		learned := func() []autoscalev1.LearnedSize {
+			GinkgoHelper()
+			var policy autoscalev1.ClusterAutoResize
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: policyName}, &policy)).To(Succeed())
+			return policy.Status.Learned
+		}
+
+		BeforeEach(func() {
+			reconciler.RecreatePods = true
+			createPolicy(autoscalev1.ModeResize)
+			createWorkload(1, nil, nil)
+			metrics.usage = nil
+		})
+
+		It("is evicted after a larger size was learned", func() {
+			createNode("roomy", resources("16", "32Gi"))
+			crashLoop(nil)
+			expectSize("500m", "1", "256Mi", "512Mi")
+			reconcileFor(0)
+			Expect(learned()).To(HaveLen(1))
+			Expect(learned()[0].MemoryRequest.String() + "/" + learned()[0].MemoryLimit.String()).To(Equal("384Mi/768Mi"))
+			Expect(podExists()).To(BeTrue())
+			reconcileFor(0)
+			Expect(podExists()).To(BeFalse())
+
+			By("forgetting the size with the ReplicaSet")
+			Expect(k8sClient.Delete(ctx, rs)).To(Succeed())
+			reconcileFor(0)
+			Expect(learned()).To(BeEmpty())
+		})
+
+		It("stays without the webhook, or when no node has room", func() {
+			crashLoop(nil)
+			reconcileFor(time.Minute)
+			Expect(learned()).To(BeEmpty())
+			createNode("roomy", resources("16", "32Gi"))
+			reconciler.RecreatePods = false
+			reconcileFor(time.Minute)
+			Expect(learned()).To(BeEmpty())
+			Expect(podExists()).To(BeTrue())
+		})
+
+		It("is never evicted while somebody may be connected", func() {
+			createNode("roomy", resources("16", "32Gi"))
+			for name, change := range map[string]func(*corev1.Pod){
+				"another container runs": func(p *corev1.Pod) {
+					p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, corev1.ContainerStatus{
+						Name: sidecarName, Image: sidecarName, ImageID: sidecarName,
+						State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now)}},
+					})
+				},
+				"the container itself runs": func(p *corev1.Pod) {
+					p.Status.ContainerStatuses[0].State = corev1.ContainerState{
+						Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now)},
+					}
+				},
+				"the pod is ready": func(p *corev1.Pod) { p.Status.Conditions[0].Status = corev1.ConditionTrue },
+			} {
+				By(name)
+				crashLoop(change)
+				reconcileFor(2 * time.Minute)
+				Expect(podExists()).To(BeTrue())
+				Expect(learned()).To(BeEmpty())
+			}
+		})
+
+		It("stays when the pod changed after it was judged", func() {
+			var seen corev1.Pod
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: podName}, &seen)).To(Succeed())
+			started := seen.DeepCopy()
+			started.Status.ContainerStatuses = []corev1.ContainerStatus{{
+				Name: containerName, Image: containerName, ImageID: containerName,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now)}},
+			}}
+			Expect(k8sClient.Status().Update(ctx, started)).To(Succeed())
+			reconciler.evict(ctx, &tracked{}, &seen, autoscalev1.LearnedSize{}, now)
+			Expect(podExists()).To(BeTrue())
+		})
+
+		It("gives up when no size helps, and frees the memory", func() {
+			createNode("roomy", resources("16", "32Gi"))
+			policy := &autoscalev1.ClusterAutoResize{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: policyName}, policy)).To(Succeed())
+			policy.Status.Learned = []autoscalev1.LearnedSize{{
+				Namespace: ns, ReplicaSet: rs.Name, UID: rs.UID, Container: containerName, Attempts: maxAttempts,
+				MemoryRequest: resource.MustParse("256Mi"), MemoryLimit: resource.MustParse("512Mi"),
+			}}
+			Expect(k8sClient.Status().Update(ctx, policy)).To(Succeed())
+			crashLoop(nil)
+			reconcileFor(2 * time.Minute)
+			Expect(learned()[0].Exhausted).To(BeTrue())
+			Expect(podExists()).To(BeTrue())
+			expectSize("500m", "1", "256Mi", "512Mi")
+		})
+	})
+
+	It("does not raise maxReplicas into the reserve of the nodes", func() {
+		factor := int32(4)
+		maxGrowthFactor = &factor
+		createPolicy(autoscalev1.ModeResize)
+		createNode("tight", resources("550m", "8Gi")) // A 500m replica fits, but only into the reserve.
+		createWorkload(4, nil, resources("5", "100Mi"))
+		createHPA(4)
+		reconcileFor(2 * time.Minute)
+		var h autoscalingv2.HorizontalPodAutoscaler
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "web"}, &h)).To(Succeed())
+		Expect(h.Spec.MaxReplicas).To(BeEquivalentTo(4))
 	})
 
 	It("raises and restores maxReplicas of the HPA", func() {
+		createNode("roomy", resources("16", "32Gi"))
 		factor := int32(4)
 		maxGrowthFactor = &factor
 		createPolicy(autoscalev1.ModeResize)

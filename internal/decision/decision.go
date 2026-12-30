@@ -59,6 +59,21 @@ const (
 	oomRecent = 10 * time.Minute
 	// oomMemory is how long memory does not shrink after an OOM kill.
 	oomMemory = 24 * time.Hour
+	// maxOOMAnswers is how often in a row memory is raised for OOM kills without proof
+	// that it helps. A resize can be reported as done and still have no effect: a kubelet
+	// that resizes a container between two crashes leaves the pod's cgroup at the old limit.
+	maxOOMAnswers = 3
+	// oomStable is how long a container must run without a kill to count as rescued. It
+	// is longer than the longest crash-loop back-off.
+	oomStable = oomRecent
+
+	// More replicas are judged once there are a quarter more. They helped if the average
+	// usage per pod dropped by at least 5%. A rise of 10% means that the load has grown.
+	judgeReplicasPercent = 125
+	helpedPercent        = 95
+	loadGrewPercent      = 110
+	// throttledPercent of the limit: usage this high hides how much the pods need.
+	throttledPercent = 90
 
 	mebibyte = 1 << 20
 )
@@ -80,6 +95,9 @@ type Config struct {
 	// MaxReplicasFactor caps an HPA's maxReplicas at this multiple of its original
 	// value. Zero is no cap, 1 leaves the HPA alone.
 	MaxReplicasFactor int64
+	// NodeReservePercent of a node's allocatable is never given to growing pods, so that
+	// pods of other workloads can still be started there. Zero reserves nothing.
+	NodeReservePercent int64
 	// MaxSampleAge is the age after which a metrics sample is ignored.
 	MaxSampleAge time.Duration
 }
@@ -103,6 +121,15 @@ type Container struct {
 	RestartOnResize map[Resource]bool
 	// OOMKilledAt is when the container was last killed for lack of memory, if ever.
 	OOMKilledAt time.Time
+	// OOMStartedAt is when the container that was killed then had been started.
+	OOMStartedAt time.Time
+	// Running means that the container runs right now.
+	Running bool
+	// KilledAtStartup means that this kill came within moments of the container's start.
+	KilledAtStartup bool
+	// LearnedMemory is the memory request new pods start with instead of the manifest's.
+	// Zero when nothing was learned.
+	LearnedMemory int64
 }
 
 // Pod is one running pod of a workload.
@@ -117,8 +144,11 @@ type Pod struct {
 	Initializing bool
 	// ResizePending means the node could not yet apply an earlier resize.
 	ResizePending bool
-	Guaranteed    bool
-	Containers    []Container
+	// Down means that no container of the pod is running and that it is waiting out a
+	// crash-loop back-off, so that nobody can be connected to it.
+	Down       bool
+	Guaranteed bool
+	Containers []Container
 }
 
 // HPA is the state of the HPA that scales the workload.
@@ -134,6 +164,8 @@ type HPA struct {
 	// ChangedElsewhere means that someone else, such as a GitOps tool, has set
 	// MaxReplicas since the controller raised it.
 	ChangedElsewhere bool
+	// NoRoom means that no node can take one more replica without using its reserve.
+	NoRoom bool
 }
 
 // HPAAction is what to do with the workload's HPA.
@@ -155,6 +187,8 @@ type Workload struct {
 	// Free is what each node could still give, that is allocatable minus requested.
 	// A node that is not listed does not limit growth.
 	Free map[string]map[Resource]int64
+	// Allocatable is the size of each node, from which its reserve is calculated.
+	Allocatable map[string]map[Resource]int64
 }
 
 // Change is one container resource to resize.
@@ -169,6 +203,17 @@ type Change struct {
 	Goal int64
 	// OOMKilled means that the change answers an OOM kill, not a metric.
 	OOMKilled bool
+	// Reverted means that earlier growth is taken back because it did not help.
+	Reverted bool
+}
+
+// Recreation is a pod that only a new pod with more memory can replace.
+type Recreation struct {
+	Pod       string
+	Container string
+	// Manifest and Failed are the memory the container should have had and the most
+	// memory it certainly had. To is the memory to try next, zero if a cap forbids more.
+	Manifest, Failed, To Size
 }
 
 // Grows reports whether the change is an increase.
@@ -197,6 +242,12 @@ const (
 	NotePinnedLimit NoteCode = "LimitEqualsRequest"
 	// NoteNoMetrics: no pod of the workload has fresh metrics.
 	NoteNoMetrics NoteCode = "NoFreshMetrics"
+	// NoteGrowthNoHelp: the container is still OOMKilled after its memory was raised.
+	NoteGrowthNoHelp NoteCode = "GrowthDidNotHelp"
+	// NoteReplicasNoHelp: more replicas did not lower the CPU usage per pod.
+	NoteReplicasNoHelp NoteCode = "ReplicasDidNotHelp"
+	// NoteClusterFull: one more replica would use up the reserve of its node.
+	NoteClusterFull NoteCode = "ClusterFull"
 )
 
 // Note is comparable, so callers can report each one once. Pod is empty when the
@@ -219,7 +270,27 @@ type State struct {
 	oomHandled map[string]time.Time
 	// oomLast holds the last OOM kill per container name, whichever the pod.
 	oomLast map[string]time.Time
+	// oomRuns holds the unproven answers to OOM kills, per pod and container.
+	oomRuns map[string]oomRun
+	// scaleOut is what the effect of more replicas is measured against.
+	scaleOut scaleOut
 }
+
+// oomRun is a series of OOM kills that were answered without proof that it helped.
+type oomRun struct {
+	answers int
+	// before is the size to go back to.
+	before   Size
+	killedAt time.Time
+	// raisedAt is when memory was last raised.
+	raisedAt time.Time
+	gaveUp   bool
+	// atStartup means that every kill came within moments of the container's start.
+	atStartup bool
+}
+
+// scaleOut is the number of pods and their average CPU usage when maxReplicas was raised.
+type scaleOut struct{ pods, usage int64 }
 
 type usageKey struct {
 	container string
@@ -235,7 +306,7 @@ func (s State) WithoutTimers() State {
 // WithoutAnswers forgets which OOM kills were answered, so that recent ones are looked
 // at again. It is for answers that were only logged.
 func (s State) WithoutAnswers() State {
-	s.oomHandled = nil
+	s.oomHandled, s.oomRuns = nil, nil
 	return s
 }
 
@@ -245,6 +316,8 @@ type Result struct {
 	Notes   []Note
 	// HPA is empty when the HPA is to be left alone.
 	HPA HPAAction
+	// Recreate lists pods that cannot be helped in place.
+	Recreate []Recreation
 }
 
 type evaluation struct {
@@ -252,12 +325,15 @@ type evaluation struct {
 	now     time.Time
 	hpa     HPA
 	free    map[string]map[Resource]int64
+	size    map[string]map[Resource]int64
 	prev    State
 	next    State
 	changes []Change
 	notes   []Note
 	noted   map[Note]bool
 	action  HPAAction
+
+	recreate []Recreation
 	// answered marks containers whose memory was already raised for an OOM kill.
 	answered map[string]bool
 	// cappedSince is the sample time of the evidence that CPU is short although every
@@ -269,10 +345,12 @@ type evaluation struct {
 // pass the returned State to the next evaluation of the same workload.
 func Evaluate(cfg Config, now time.Time, w Workload, prev State) (Result, State) {
 	e := &evaluation{
-		cfg: cfg, now: now, hpa: w.HPA, free: map[string]map[Resource]int64{}, prev: prev, noted: map[Note]bool{}, answered: map[string]bool{},
+		cfg: cfg, now: now, hpa: w.HPA, free: map[string]map[Resource]int64{}, size: w.Allocatable,
+		prev: prev, noted: map[Note]bool{}, answered: map[string]bool{},
 		next: State{
 			since: map[string]time.Time{}, peaks: map[usageKey]history{},
 			oomHandled: map[string]time.Time{}, oomLast: maps.Clone(prev.oomLast),
+			oomRuns: map[string]oomRun{}, scaleOut: prev.scaleOut,
 		},
 	}
 
@@ -310,7 +388,7 @@ func Evaluate(cfg Config, now time.Time, w Workload, prev State) (Result, State)
 		}
 	}
 	e.replicas(pods)
-	return Result{Changes: e.changes, Notes: e.notes, HPA: e.action}, e.next
+	return Result{Changes: e.changes, Notes: e.notes, HPA: e.action, Recreate: e.recreate}, e.next
 }
 
 func (e *evaluation) cpu(all []Pod, fresh []*Pod, name string) {
@@ -381,7 +459,7 @@ func (e *evaluation) cpu(all []Pod, fresh []*Pod, name string) {
 
 func (e *evaluation) memory(p *Pod, c *Container) {
 	used, ok := c.Usage[Memory]
-	if e.answered[p.Name+"/"+c.Name] {
+	if key := p.Name + "/" + c.Name; e.answered[key] || e.next.oomRuns[key].gaveUp {
 		return
 	}
 	if !e.managed(c, Memory) || !ok {
@@ -405,9 +483,15 @@ func (e *evaluation) memory(p *Pod, c *Container) {
 
 // oomKill raises request and limit by half when the container was just killed for lack
 // of memory. Metrics often miss such a spike, and restarting at the same size would end
-// the same way.
+// the same way. If the kills go on and nothing shows that the growth took effect, it is
+// taken back: it would only reserve memory that other workloads need.
 func (e *evaluation) oomKill(p *Pod, c *Container) {
 	key := p.Name + "/" + c.Name
+	run := e.openRun(key, c)
+	if run.gaveUp {
+		e.note(Note{Code: NoteGrowthNoHelp, Pod: p.Name, Container: c.Name, Resource: Memory})
+		e.replace(p, c, run)
+	}
 	if c.OOMKilledAt.IsZero() || e.now.Sub(c.OOMKilledAt) > oomRecent {
 		return
 	}
@@ -419,6 +503,20 @@ func (e *evaluation) oomKill(p *Pod, c *Container) {
 	}
 	if e.prev.oomHandled[key].Equal(c.OOMKilledAt) {
 		e.next.oomHandled[key] = c.OOMKilledAt
+		return
+	}
+	if run.answers >= maxOOMAnswers {
+		e.next.oomHandled[key] = c.OOMKilledAt
+		// A container that was started before the last raise says nothing about it. And
+		// one that runs may run because of it: taking its memory away could kill it.
+		if c.Running || !c.OOMStartedAt.After(run.raisedAt) {
+			return
+		}
+		run.gaveUp, run.killedAt = true, c.OOMKilledAt
+		run.atStartup = run.atStartup && c.KilledAtStartup
+		e.next.oomRuns[key] = run
+		e.note(Note{Code: NoteGrowthNoHelp, Pod: p.Name, Container: c.Name, Resource: Memory})
+		e.revert(p, c, run.before)
 		return
 	}
 	if p.ResizePending {
@@ -437,9 +535,79 @@ func (e *evaluation) oomKill(p *Pod, c *Container) {
 	}
 	before := len(e.changes)
 	e.grow(p, c, Memory, want, want, max(size.Limit, size.Request))
-	if len(e.changes) > before {
+	grown := len(e.changes) > before
+	if grown {
 		e.changes[before].OOMKilled = true
 		e.answered[key] = true
+	}
+	if grown || run.answers > 0 {
+		if run.answers == 0 {
+			run.before, run.atStartup = size, true
+		}
+		run.atStartup = run.atStartup && c.KilledAtStartup
+		run.answers++
+		run.killedAt, run.raisedAt = c.OOMKilledAt, e.now
+		e.next.oomRuns[key] = run
+	}
+}
+
+// openRun returns the container's series of unproven answers and keeps it for the next
+// evaluation. The series ends when usage above the old limit proves that the growth took
+// effect, or when the container has lasted long enough without another kill.
+func (e *evaluation) openRun(key string, c *Container) oomRun {
+	run, ok := e.prev.oomRuns[key]
+	if !ok {
+		return oomRun{}
+	}
+	proven := run.before.Limit > 0 && c.Usage[Memory] > run.before.Limit
+	lasted := e.now.Sub(run.killedAt)
+	if c.OOMKilledAt.After(run.killedAt) {
+		lasted = c.OOMKilledAt.Sub(run.killedAt)
+	}
+	if proven || lasted > oomStable {
+		return oomRun{}
+	}
+	e.next.oomRuns[key] = run
+	return run
+}
+
+// replace proposes a new pod with half as much memory again. The new size takes effect
+// there, because the pod's cgroup is created with it. Only a pod that is down is replaced:
+// it serves nobody, so no session is cut.
+func (e *evaluation) replace(p *Pod, c *Container, run oomRun) {
+	base := c.Base[Memory]
+	if !run.atStartup || !p.Down || base.Limit <= 0 || run.before.Limit <= 0 || c.RestartOnResize[Memory] {
+		return
+	}
+	limit := roundUp(mulDivCeil(run.before.Limit, oomGrowPercent, 100), Memory)
+	to := Size{Limit: limit, Request: min(roundUp(mulDivCeil(limit, base.Request, base.Limit), Memory), limit)}
+	if f := e.cfg.MaxGrowthFactor; f > 0 && to.Request > mulDivCeil(base.Request, f, 1) {
+		to = Size{}
+	}
+	if budget, ok := e.cfg.MaxPerPod[Memory]; ok {
+		for i := range p.Containers {
+			if o := &p.Containers[i]; o.Name != c.Name {
+				budget -= max(o.Current[Memory].Request, o.Current[Memory].Limit)
+			}
+		}
+		if to.Limit > budget {
+			to = Size{}
+		}
+	}
+	e.recreate = append(e.recreate, Recreation{Pod: p.Name, Container: c.Name, Manifest: base, Failed: run.before, To: to})
+}
+
+// revert takes memory back to an earlier, smaller size.
+func (e *evaluation) revert(p *Pod, c *Container, to Size) {
+	from := c.Current[Memory]
+	if to.Request >= from.Request {
+		return
+	}
+	before := len(e.changes)
+	e.apply(p, c, Memory, to, max(from.Limit, from.Request))
+	if len(e.changes) > before {
+		e.changes[before].Reverted = true
+		e.answered[p.Name+"/"+c.Name] = true
 	}
 }
 
@@ -457,6 +625,7 @@ func (e *evaluation) replicas(pods []Pod) {
 		e.note(Note{Code: NoteHPAChangedElsewhere})
 		if e.heldFor("hpa/release", e.now, e.cfg.ScaleDownAfter) {
 			e.action = HPARelease
+			e.next.scaleOut = scaleOut{}
 		}
 
 	case !e.cappedSince.IsZero() && h.AtMax:
@@ -473,15 +642,64 @@ func (e *evaluation) replicas(pods []Pod) {
 				return
 			}
 		}
+		if h.NoRoom {
+			e.note(Note{Code: NoteClusterFull})
+			return
+		}
+		now, helps := e.replicasHelp(pods)
+		if !helps {
+			e.note(Note{Code: NoteReplicasNoHelp})
+			return
+		}
 		if e.heldFor("hpa/raise", e.cappedSince, e.cfg.ScaleUpAfter) {
 			e.action = HPARaise
+			if e.next.scaleOut.pods == 0 {
+				e.next.scaleOut = now
+			}
 		}
 
 	case h.MaxReplicas > h.OriginalMax && h.CurrentReplicas <= h.OriginalMax:
 		if e.heldFor("hpa/restore", e.now, e.cfg.ScaleDownAfter) {
 			e.action = HPARestore
+			e.next.scaleOut = scaleOut{}
 		}
 	}
+}
+
+// replicasHelp returns the present scale and whether adding replicas has lowered the
+// usage per pod so far. Load that does not spread over more pods, such as background
+// work in every pod, would otherwise fill the cluster without helping anyone.
+func (e *evaluation) replicasHelp(pods []Pod) (scaleOut, bool) {
+	var now scaleOut
+	var limit int64
+	limited := true
+	for i := range pods {
+		p := &pods[i]
+		if p.SampleTime.IsZero() || e.now.Sub(p.SampleTime) > e.cfg.MaxSampleAge {
+			continue
+		}
+		now.pods++
+		for j := range p.Containers {
+			c := &p.Containers[j]
+			now.usage += c.Usage[CPU]
+			limit += c.Current[CPU].Limit
+			limited = limited && c.Current[CPU].Limit > 0
+		}
+	}
+	throttled := limited && !below(now.usage, limit, throttledPercent)
+	if now.pods > 0 {
+		now.usage /= now.pods
+	}
+	start := e.prev.scaleOut
+	if start.pods == 0 || below(now.pods, start.pods, judgeReplicasPercent) {
+		return now, true // Too few new replicas to tell.
+	}
+	helped := !above(now.usage, start.usage, helpedPercent)
+	if !helped && !throttled && !above(now.usage, start.usage, loadGrewPercent) {
+		return now, false
+	}
+	e.next.scaleOut = now
+	return now, true
 }
 
 // ceiling is the most the container's request may be, given the node, the optional caps
@@ -508,11 +726,17 @@ func (e *evaluation) nodeCeiling(p *Pod, c *Container, r Resource) int64 {
 	if !ok {
 		return math.MaxInt64
 	}
+	free -= e.reserve(p.Node, r)
 	request := c.Current[r].Request
 	if r == CPU && free < request/minNodeShare {
 		return request
 	}
 	return request + max(free, 0)
+}
+
+// reserve is the part of the node that growing pods may not use.
+func (e *evaluation) reserve(node string, r Resource) int64 {
+	return mulDivCeil(e.size[node][r], e.cfg.NodeReservePercent, 100)
 }
 
 // managed reports whether the rules can apply to the container's resource.
@@ -567,7 +791,13 @@ func (e *evaluation) grow(p *Pod, c *Container, r Resource, need, want, usage in
 		to.Limit = to.Request
 	default:
 		// The limit keeps the manifest's ratio, stays within maxPerPod, and never drops.
-		to.Limit = max(min(limitFor(to.Request, base, from, r), limitBudget), from.Limit, to.Request)
+		limit := min(limitFor(to.Request, base, from, r), limitBudget)
+		if free, ok := e.free[p.Node][r]; ok && r == Memory {
+			// Memory above the request is not reserved. A larger limit must not let the
+			// pod take what the node has promised to others.
+			limit = min(limit, from.Request+max(free-e.reserve(p.Node, r), 0))
+		}
+		to.Limit = max(limit, from.Limit, to.Request)
 	}
 	e.apply(p, c, r, to, usage)
 }
@@ -598,6 +828,9 @@ func (e *evaluation) recordUsage(fresh []*Pod) {
 // full window of history shows that the container needs less.
 func (e *evaluation) floor(p *Pod, c *Container, r Resource) int64 {
 	base := c.Base[r]
+	if r == Memory && c.LearnedMemory > 0 {
+		return max(base.Request, c.LearnedMemory) // With less it cannot even start.
+	}
 	if e.cfg.OptimizeWindow <= 0 || c.RestartOnResize[r] {
 		return base.Request
 	}

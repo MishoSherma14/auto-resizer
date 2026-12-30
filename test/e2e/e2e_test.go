@@ -175,8 +175,9 @@ var _ = Describe("auto-resize-controller", Ordered, func() {
 	It("grows without fixed caps until the node is full, then adds replicas", func() {
 		before, err := strconv.Atoi(kubectl("get", "hpa", "cpu", "-n", testNamespace, "-o", "jsonpath={.spec.maxReplicas}"))
 		Expect(err).NotTo(HaveOccurred())
+		// Kind has one node, so a replica added to a full node can only go into the reserve.
 		kubectl("patch", "clusterautoresize", "default", "--type=merge", "-p",
-			`{"spec":{"maxPerPod":null,"maxGrowthFactor":null,"maxReplicasFactor":null}}`)
+			`{"spec":{"maxPerPod":null,"maxGrowthFactor":null,"maxReplicasFactor":null,"nodeReservePercent":0}}`)
 		Eventually(logs).Should(MatchRegexp(`"reason":"NodeFull","pod":"cpu-`))
 		Eventually(func() (int, error) {
 			return strconv.Atoi(kubectl("get", "hpa", "cpu", "-n", testNamespace, "-o", "jsonpath={.spec.maxReplicas}"))

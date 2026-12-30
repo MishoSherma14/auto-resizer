@@ -16,6 +16,12 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - pods/eviction
+  verbs:
+  - create
+- apiGroups:
+  - ""
+  resources:
   - pods/resize
   verbs:
   - patch
@@ -35,6 +41,12 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - autoscale.example.io
+  resources:
+  - clusterautoresizes/status
+  verbs:
+  - patch
 - apiGroups:
   - autoscaling
   resources:
