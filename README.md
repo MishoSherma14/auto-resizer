@@ -132,14 +132,14 @@ Example: 4 pods with a 500m request each use 800m while the HPA is at its maximu
 
 ## Containers that are OOMKilled at startup
 
-A container that dies within 10 seconds of every start cannot always be helped in place. Seen on Kubernetes 1.35.5: when it is resized between two crashes, the kubelet reports the new limit, but the pod's cgroup keeps the old one. Such a pod has to be replaced by one that starts with more memory:
+A container that dies within 10 seconds of every start cannot always be helped in place. Seen on Kubernetes 1.35.5: when it is resized between two crashes, the kubelet reports the new limit, but the pod's cgroup keeps the old one if nothing in the pod is running at that moment. Next to a running sidecar, raising memory in place did work. Otherwise the pod has to be replaced by one that starts with more memory:
 
 1. After three raises in place that did not help, the controller records a size with 50% more memory in the status of the `ClusterAutoResize` object.
 2. It evicts the pod. PodDisruptionBudgets are respected.
 3. The ReplicaSet creates a new pod, and the webhook gives it the learned size. The Deployment and the ReplicaSet are not changed.
 4. If the new pod dies the same way, the next size is tried, up to four times (about five times the manifest's memory). After that new pods start at the manifest's size again.
 
-**No active session is cut.** A pod is evicted only while it is not ready, none of its containers is running, sidecars included, and it waits in `CrashLoopBackOff`. The eviction names the exact version of the pod that was judged, so the API server refuses it if anything has changed since. A pod whose sidecar still runs is therefore never replaced; raise the memory in its manifest. Only one pod per workload is replaced at a time, and only if a node has room outside its reserve.
+**No active session is cut.** A pod is evicted only while it is not ready, none of its containers is running, sidecars included, and it waits in `CrashLoopBackOff`. The eviction names the exact version of the pod that was judged, so the API server refuses it if anything has changed since. A pod whose sidecar still runs is therefore never replaced. Only one pod per workload is replaced at a time, and only if a node has room outside its reserve.
 
 The size belongs to the ReplicaSet: a new rollout starts from its own manifest. If the webhook cannot be reached, pods start with the manifest's size (`failurePolicy: Ignore`). A ResourceQuota that is too small for the learned size keeps the new pod from being created. `--set webhook.enabled=false` turns all of this off. The Kustomize manifests do not include it.
 
@@ -197,7 +197,7 @@ To opt a workload out, annotate its Deployment with `autoscale.example.io/enable
 - A new pod starts at its manifest size and is resized only after it shows load. The stage 2 webhook will change that.
 - When a node is full, a pod on it stops growing. With an HPA new replicas take the load; without one, nothing moves the pod to another node before stage 3.
 
-- A container that is OOMKilled at startup next to a running sidecar is not rescued, because replacing the pod could cut the sidecar's connections.
+- A container that needs more than about five times its manifest's memory at startup is not rescued. The controller gives up and frees the memory; raise it in the manifest.
 
 ## Troubleshooting
 
