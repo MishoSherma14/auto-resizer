@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	autoscalev1 "example.io/auto-resize-controller/api/v1"
+	"example.io/auto-resize-controller/internal/decision"
 )
 
 const (
@@ -293,6 +294,29 @@ var _ = Describe("ClusterAutoResize controller", func() {
 		Expect(k8sClient.Update(ctx, &policy)).To(Succeed())
 		reconcileFor(time.Minute)
 		expectSize("500m", "1", "384Mi", "768Mi")
+	})
+
+	It("does not claim in DryRun that raising memory did not help", func() {
+		createPolicy(autoscalev1.ModeDryRun)
+		createWorkload(1, nil, nil)
+		for range 6 {
+			var pod corev1.Pod
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: podName}, &pod)).To(Succeed())
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+				Name: containerName, Image: containerName, ImageID: containerName, RestartCount: 1,
+				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					Reason: oomKilled, ExitCode: 137, StartedAt: metav1.NewTime(now), FinishedAt: metav1.NewTime(now),
+				}},
+			}}
+			Expect(k8sClient.Status().Update(ctx, &pod)).To(Succeed())
+			reconcileFor(20 * time.Second)
+			for _, t := range reconciler.workloads {
+				for n := range t.notes {
+					Expect(n.Code).NotTo(Equal(decision.NoteGrowthNoHelp))
+				}
+			}
+		}
+		expectSize("500m", "1", "256Mi", "512Mi")
 	})
 
 	It("grows past any fixed size, but not past the node", func() {

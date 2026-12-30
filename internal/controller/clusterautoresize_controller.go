@@ -200,7 +200,7 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 		}
 		r.workloads[rs.UID] = t
 		dryRun := spec.Mode == autoscalev1.ModeDryRun
-		if t.dryRunState && !dryRun {
+		if t.dryRunState { // Nothing was raised, so no kill since then can prove that raising does not help.
 			t.state = t.state.WithoutAnswers()
 		}
 		t.dryRunState = dryRun
