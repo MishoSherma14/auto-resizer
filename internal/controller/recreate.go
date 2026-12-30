@@ -24,6 +24,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -122,8 +123,13 @@ func (r *ClusterAutoResizeReconciler) evict(
 			UID: &pod.UID, ResourceVersion: &pod.ResourceVersion,
 		}},
 	})
+	if apierrors.IsTooManyRequests(err) || apierrors.IsConflict(err) {
+		// A PodDisruptionBudget protects the pod, or it has changed: nothing is wrong.
+		log.Info("Eviction refused, the Pod stays", "reason", err.Error())
+		return
+	}
 	if err != nil {
-		log.Error(err, "Eviction refused, the Pod stays")
+		log.Error(err, "Could not evict Pod")
 		return
 	}
 	log.Info("Evicted a Pod that cannot start, the new one gets the learned size")
