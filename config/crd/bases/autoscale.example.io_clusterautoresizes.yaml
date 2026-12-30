@@ -100,6 +100,16 @@ spec:
                 - DryRun
                 - Resize
                 type: string
+              nodeReservePercent:
+                description: |-
+                  nodeReservePercent is the share of each node's allocatable CPU and memory that
+                  growing pods never take, so that other pods can still be started there. An HPA's
+                  maxReplicas is not raised either when only the reserve is left. 10 when omitted,
+                  0 turns it off.
+                format: int32
+                maximum: 50
+                minimum: 0
+                type: integer
               optimize:
                 description: optimize lowers oversized requests below the manifest.
                   Off when omitted.

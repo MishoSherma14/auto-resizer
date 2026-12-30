@@ -21,12 +21,15 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	resourcehelper "k8s.io/component-helpers/resource"
+	schedulinghelper "k8s.io/component-helpers/scheduling/corev1"
+	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	metricsv1beta1 "k8s.io/metrics/pkg/apis/metrics/v1beta1"
 
 	autoscalev1 "example.io/auto-resize-controller/api/v1"
@@ -48,6 +51,9 @@ const (
 
 	// startupGrace is how long a pod that is not ready is presumed to be starting.
 	startupGrace = 5 * time.Minute
+
+	// defaultNodeReserve applies when the policy does not set nodeReservePercent.
+	defaultNodeReserve = 10
 )
 
 // policyConfig validates what the CRD schema cannot express.
@@ -58,6 +64,11 @@ func policyConfig(spec autoscalev1.ClusterAutoResizeSpec) (decision.Config, erro
 		ScaleDownAfter:    30 * time.Minute,
 		MaxPerPod:         map[decision.Resource]int64{},
 		MaxSampleAge:      maxSampleAge,
+
+		NodeReservePercent: defaultNodeReserve,
+	}
+	if spec.NodeReservePercent != nil {
+		cfg.NodeReservePercent = int64(*spec.NodeReservePercent)
 	}
 	if m := spec.MaxPerPod; m != nil {
 		if m.CPU != nil {
@@ -240,6 +251,58 @@ func hpaFor(rs *appsv1.ReplicaSet, hpas map[targetKey]scaler) scaler {
 func resizable(pod *corev1.Pod) bool {
 	return pod.Status.Phase == corev1.PodRunning && pod.DeletionTimestamp == nil &&
 		pod.Spec.Resources == nil // Pod-level resources follow different resize rules.
+}
+
+func allocatableByNode(nodes []corev1.Node) map[string]map[decision.Resource]int64 {
+	out := make(map[string]map[decision.Resource]int64, len(nodes))
+	for i := range nodes {
+		out[nodes[i].Name] = amounts(nodes[i].Status.Allocatable)
+	}
+	return out
+}
+
+// roomForReplica reports whether some node that may run the pod can take one more
+// without using its reserve. A replica that only fits into the reserve would leave no
+// room for the pods of others.
+func roomForReplica(
+	template *corev1.PodTemplateSpec, nodes []corev1.Node, free map[string]map[decision.Resource]int64, reservePercent int64,
+) bool {
+	if reservePercent <= 0 {
+		return true
+	}
+	pod := &corev1.Pod{ObjectMeta: template.ObjectMeta, Spec: template.Spec}
+	need := amounts(resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{}))
+	affinity := nodeaffinity.GetRequiredNodeAffinity(pod)
+	for i := range nodes {
+		n := &nodes[i]
+		if n.Spec.Unschedulable || !nodeReady(n) {
+			continue
+		}
+		if _, repelled := schedulinghelper.FindMatchingUntoleratedTaint(logr.Discard(), n.Spec.Taints, pod.Spec.Tolerations,
+			func(t *corev1.Taint) bool { return t.Effect != corev1.TaintEffectPreferNoSchedule }, false); repelled {
+			continue
+		}
+		if ok, err := affinity.Match(n); err != nil || !ok {
+			continue
+		}
+		size, fits := amounts(n.Status.Allocatable), true
+		for _, r := range []decision.Resource{decision.CPU, decision.Memory} {
+			fits = fits && free[n.Name][r]-size[r]*reservePercent/100 >= need[r]
+		}
+		if fits {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeReady(n *corev1.Node) bool {
+	for _, c := range n.Status.Conditions {
+		if c.Type == corev1.NodeReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 // freeByNode returns what each node could still give: allocatable minus the requests of

@@ -12,7 +12,7 @@ It works on its own and alongside your HPAs, in this order:
 3. When the nodes have no more room for them, it raises the HPA's maximum, one replica at a time, so that new pods can go to other nodes.
 4. When a workload has more than it needs, it takes the surplus back.
 
-There are no fixed size or replica limits: a workload gets what it needs, as long as the cluster has it.
+There are no fixed size or replica limits: a workload gets what it needs, as long as the cluster has it. Growth never uses the last 10% of a node, and growth that does not help is stopped or taken back, so that one workload does not harm the others.
 
 **Status: stage 1 (MVP).** The webhook (stage 2) and eviction and Slack notifications (stage 3) do not exist yet.
 
@@ -74,6 +74,7 @@ The chart creates one cluster-wide `ClusterAutoResize` object named `default` fr
 | `maxPerPod` | none | Optional cap on one pod, summed over its containers, for example `{cpu: "4", memory: 8Gi}` |
 | `maxGrowthFactor` | none | Optional cap on a request, as a multiple of its manifest value |
 | `maxReplicasFactor` | none | Optional cap on an HPA's `maxReplicas`, as a multiple of its original value. `1` leaves HPAs alone |
+| `nodeReservePercent` | `10` | Share of each node that growth never takes (0 to 50). See [Protecting other workloads](#protecting-other-workloads) |
 | `optimize.enabled` | `true` | Lower oversized requests below the manifest. Off if `optimize` is omitted from an object you create yourself |
 | `optimize.window` | `24h` | Usage history needed first. Its highest usage decides the size |
 | `optimize.minimum` | `cpu: 10m`, `memory: 32Mi` | The least a request may be lowered to |
@@ -95,10 +96,12 @@ Utilization is a percentage of the pod's current request. The cluster is evaluat
 | Replicas back at the original maximum or below for 30 minutes | `maxReplicas` returns to its original value |
 | Memory > 80% | That pod only, immediately: usage / 0.8, but at least +25% |
 | Container was OOMKilled | At once, even without metrics: request and limit +50%. Its memory does not shrink for 24 hours |
+| Still OOMKilled after three raises, and no sign that they took effect | Memory goes back to its size before the first raise, and is left alone until the container has run for 10 minutes |
+| A quarter more replicas, but the CPU usage per pod did not drop | `maxReplicas` is not raised further, unless the load grows |
 | < 40% for 30 minutes | −20%, then another 30 minutes. Not below the manifest, unless optimization shows less is enough |
 | Metrics missing or older than 2 minutes | Nothing, and the timer starts over. An OOM kill is still answered |
 
-- A pod never asks for more than its node has free (allocatable minus the requests of all pods on it). If less is free than needed, it takes what there is.
+- A pod never asks for more than its node has free (allocatable minus the requests of all pods on it), and leaves the node's reserve alone. If less is free than needed, it takes what there is.
 - Limits grow with requests in the manifest's proportion, up to `maxPerPod` if it is set. A limit that is already higher is not reduced.
 - The QoS class never changes: a Burstable pod's requests stop just short of its limits.
 - The 30 seconds and 30 minutes are measured in metric sample time, so reading one sample twice is not evidence.
@@ -106,6 +109,12 @@ Utilization is a percentage of the pod's current request. The cluster is evaluat
 - Timers are kept in memory. A restart or a leader change starts them over.
 
 Example: 4 pods with a 500m request each use 800m while the HPA is at its maximum of 4. Every pod gets a 1000m request, and the HPA stays at 4.
+
+## Protecting other workloads
+
+- **Reserve.** 10% of every node (`nodeReservePercent`) is never given to growing pods, and `maxReplicas` is not raised when a new replica would fit only into the reserve (`ClusterFull`). Other pods can still be started or moved there. With a node autoscaler, which adds nodes only for pods that do not fit, set it to `0`.
+- **Memory limits.** A raised memory limit never lets a pod use more than its request plus what is free on the node outside the reserve.
+- **Did it help?** Memory raised for OOM kills is taken back if the kills go on (`GrowthDidNotHelp`). More replicas are no longer added if they do not lower the usage per pod (`ReplicasDidNotHelp`).
 
 ## Optimization
 
@@ -138,6 +147,7 @@ The reason is logged once:
 - `ResizeWouldRestart`: the container has `resizePolicy: RestartContainer`.
 - `ResizePending`: the node has no room. The pod does not grow further until the previous resize is applied.
 - `NodeFull`: the node has no room for the growth the pod needs.
+- `GrowthDidNotHelp`, `ReplicasDidNotHelp`, `ClusterFull`: see [Protecting other workloads](#protecting-other-workloads).
 - `AtCap`: an optional cap, `maxPerPod` or `maxGrowthFactor`, is reached.
 
 - `ReplicasAtCap`: no pod can get more CPU and the optional `maxReplicasFactor` is reached.
@@ -150,7 +160,7 @@ To opt a workload out, annotate its Deployment with `autoscale.example.io/enable
 
 ## Known limitations
 
-- **A memory leak looks like load.** Without `maxPerPod` or `maxGrowthFactor`, a leaking container keeps growing until its node is full, and leaves no room there for other pods. Set a cap for workloads you do not trust.
+- **A memory leak looks like load.** Without `maxPerPod` or `maxGrowthFactor`, a leaking container keeps growing until only the reserve of its node is left. Set a cap for workloads you do not trust.
 - A bigger pod does not help an application that cannot use it, such as a single-threaded one that already fills one core.
 - Growing workloads can make a node autoscaler add nodes. Set limits on cost there.
 
@@ -159,6 +169,8 @@ To opt a workload out, annotate its Deployment with `autoscale.example.io/enable
 - Some runtimes fix their size at startup. A JVM, for example, does not extend its maximum heap when the container gets more memory.
 - A new pod starts at its manifest size and is resized only after it shows load. The stage 2 webhook will change that.
 - When a node is full, a pod on it stops growing. With an HPA new replicas take the load; without one, nothing moves the pod to another node before stage 3.
+
+- **A container that is OOMKilled within moments of starting may not be rescued.** Seen on Kubernetes 1.35.5: when a container is resized between two crashes, the kubelet reports the new limit, but the pod's cgroup keeps the old one. The controller then takes the growth back and logs `GrowthDidNotHelp`. Raise the memory in the manifest.
 
 ## Troubleshooting
 

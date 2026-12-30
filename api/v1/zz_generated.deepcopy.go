@@ -111,6 +111,11 @@ func (in *ClusterAutoResizeSpec) DeepCopyInto(out *ClusterAutoResizeSpec) {
 		*out = new(int32)
 		**out = **in
 	}
+	if in.NodeReservePercent != nil {
+		in, out := &in.NodeReservePercent, &out.NodeReservePercent
+		*out = new(int32)
+		**out = **in
+	}
 	if in.Optimize != nil {
 		in, out := &in.Optimize, &out.Optimize
 		*out = new(Optimize)

@@ -155,6 +155,7 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 	hpaByTarget := indexHPAs(hpas.Items)
 	managed := namespaceFilter(spec)
 	free := freeByNode(nodes.Items, pods.Items)
+	allocatable := allocatableByNode(nodes.Items)
 
 	now := time.Now()
 	if r.Now != nil {
@@ -168,7 +169,10 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 			continue
 		}
 		hpa := hpaFor(rs, hpaByTarget)
-		w := decision.Workload{HPA: hpa.HPA, Free: free}
+		if hpa.Exists && hpa.AtMax {
+			hpa.NoRoom = !roomForReplica(&rs.Spec.Template, nodes.Items, free, cfg.NodeReservePercent)
+		}
+		w := decision.Workload{HPA: hpa.HPA, Free: free, Allocatable: allocatable}
 		live := map[string]*corev1.Pod{}
 		for _, pod := range podsByOwner[rs.UID] {
 			if resizable(pod) {
@@ -320,6 +324,9 @@ var noteText = map[decision.NoteCode]string{
 	decision.NoteHPAChangedElsewhere: "maxReplicas was changed by someone else after the controller raised it",
 	decision.NotePinnedLimit:         "Container is not optimized: its manifest sets the limit equal to the request",
 	decision.NoteNoMetrics:           "No fresh metrics, workload is left alone",
+	decision.NoteGrowthNoHelp:        "Container is still OOMKilled after its memory was raised, the growth is taken back",
+	decision.NoteReplicasNoHelp:      "More replicas did not lower the CPU usage per pod, maxReplicas is not raised further",
+	decision.NoteClusterFull:         "No node has room for another replica outside its reserve",
 }
 
 func (t *tracked) reportDryRun(log logr.Logger, changes []decision.Change) {
@@ -341,6 +348,9 @@ func describe(c decision.Change) []any {
 	}
 	if c.OOMKilled {
 		out = append(out, "cause", "OOMKilled")
+	}
+	if c.Reverted {
+		out = append(out, "cause", decision.NoteGrowthNoHelp)
 	}
 	if c.Goal > 0 {
 		out = append(out, "requestGoal", format(c.Resource, c.Goal))

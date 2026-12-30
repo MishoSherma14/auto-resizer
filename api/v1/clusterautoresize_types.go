@@ -113,6 +113,15 @@ type ClusterAutoResizeSpec struct {
 	// +optional
 	MaxReplicasFactor *int32 `json:"maxReplicasFactor,omitempty"`
 
+	// nodeReservePercent is the share of each node's allocatable CPU and memory that
+	// growing pods never take, so that other pods can still be started there. An HPA's
+	// maxReplicas is not raised either when only the reserve is left. 10 when omitted,
+	// 0 turns it off.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=50
+	// +optional
+	NodeReservePercent *int32 `json:"nodeReservePercent,omitempty"`
+
 	// optimize lowers oversized requests below the manifest. Off when omitted.
 	// +optional
 	Optimize *Optimize `json:"optimize,omitempty"`

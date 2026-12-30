@@ -30,7 +30,9 @@ policy:
     targetUtilization: 80
     scaleUpAfter: 30s
     scaleDownAfter: 30m
-    # Growth is limited only by the room on the nodes. Optional caps:
+    # Growth is limited only by the room on the nodes, of which 10% always stay free for
+    # other pods. Optional settings:
+    # nodeReservePercent: 10  # 0 to 50. 0 lets pods fill a node completely.
     # maxPerPod: {cpu: "4", memory: 8Gi}
     # maxGrowthFactor: 4      # Request, as a multiple of the manifest.
     # maxReplicasFactor: 2    # HPA maxReplicas, as a multiple. 1 leaves HPAs alone.
