@@ -16,6 +16,8 @@ There are no fixed size or replica limits: a workload gets what it needs, as lon
 
 **Status: stage 1 (MVP).** The webhook and eviction exist only for [containers that cannot start](#containers-that-are-oomkilled-at-startup). Starting every pod at its learned size (stage 2), moving pods off full nodes and Slack notifications (stage 3) do not exist yet.
 
+To see first which of your manifests ask for too little or too much, without changing anything, use [workload profiles](#workload-profiles) in `DryRun`.
+
 ## Requirements
 
 - Kubernetes 1.33+ (in-place resize). On 1.33 the API rejects lowering a memory limit: growth works, while attempts to shrink show up as errors in the log.
@@ -49,13 +51,19 @@ helm uninstall auto-resizer --namespace auto-resizer
 
 Uninstalling stops the controller. Pods keep their current size until they are recreated, and an HPA maximum that was raised stays raised: its previous value is in the annotation `autoscale.example.io/original-max-replicas`. Helm neither upgrades nor deletes the CRD.
 
-### Upgrading from 0.2.0
+### Upgrading from 0.2.0 or later
 
-Helm does not upgrade CRDs, and learned sizes are stored in a new field. Update the CRD first:
+Helm neither upgrades CRDs nor adds new ones to an existing installation. Apply both first:
 
 ```bash
 kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.com/MishoSherma14/auto-resizer/HEAD/charts/auto-resizer/crds/autoscale.example.io_clusterautoresizes.yaml
 ```
+
+```bash
+kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.com/MishoSherma14/auto-resizer/HEAD/charts/auto-resizer/crds/autoscale.example.io_workloadprofiles.yaml
+```
+
+Without the second one resizing works, but there are no workload profiles. Argo CD applies both by itself.
 
 ```bash
 helm upgrade auto-resizer oci://ghcr.io/mishosherma14/charts/auto-resizer --namespace auto-resizer --reset-then-reuse-values
@@ -65,11 +73,7 @@ Use `--reset-then-reuse-values` rather than `--reuse-values`, which leaves out t
 
 ### Upgrading from 0.1.0
 
-0.1.0 had mandatory caps. Update the CRD first, and do not reuse the old values, which contain them:
-
-```bash
-kubectl apply --server-side --force-conflicts -f https://raw.githubusercontent.com/MishoSherma14/auto-resizer/HEAD/charts/auto-resizer/crds/autoscale.example.io_clusterautoresizes.yaml
-```
+0.1.0 had mandatory caps. Apply both CRDs as above, and do not reuse the old values, which contain the caps:
 
 ```bash
 helm upgrade auto-resizer oci://ghcr.io/mishosherma14/charts/auto-resizer --namespace auto-resizer --reset-values
@@ -92,10 +96,43 @@ The chart creates one cluster-wide `ClusterAutoResize` object named `default` fr
 | `optimize.enabled` | `true` | Lower oversized requests below the manifest. Off if `optimize` is omitted from an object you create yourself |
 | `optimize.window` | `24h` | Usage history needed first. Its highest usage decides the size |
 | `optimize.minimum` | `cpu: 10m`, `memory: 32Mi` | The least a request may be lowered to |
+| `profileDays` | `14` | Days of usage history in the [workload profiles](#workload-profiles) (0 to 60). `0` turns them off |
 | `includeNamespaces` | `[]` | When not empty, only these namespaces are managed |
 | `excludeNamespaces` | `[kube-system]` | Namespaces that are never touched |
 
 The image, replicas, resources and scheduling settings are in [values.yaml](charts/auto-resizer/values.yaml).
+
+## Workload profiles
+
+For every Deployment it manages, the controller keeps a `WorkloadProfile` object with the same name. It compares what the manifest asks for with what the pods really used, also in `DryRun`:
+
+```bash
+kubectl get workloadprofiles -A
+```
+
+```text
+NAMESPACE  NAME         STATUS     CPU REQ  CPU PEAK  CPU SUGGESTED  MEM REQ  MEM PEAK  MEM SUGGESTED  DAYS
+shop       api-gateway  Risk       500m     1400m     2100m          512Mi    300Mi     512Mi          14
+shop       billing      Oversized  2        150m      230m           1Gi      210Mi     315Mi          14
+shop       auth         OK         300m     200m      300m           256Mi    160Mi     256Mi          14
+```
+
+| Status | Meaning |
+|---|---|
+| `Risk` | Usage was clearly above the request (more than 20m or 16Mi), reached 90% of a limit, or a container was OOMKilled. Shown without waiting for a week of history |
+| `NoRequest` | The manifest has no request, so nothing is reserved for the workload |
+| `Oversized` | The request is at least 1.5 times the suggestion, and lowering it frees at least 50m or 64Mi per pod |
+| `Learning` | Less than 7 days of history. No risk so far, but it is too early to say that the request is too large |
+| `OK` | The request fits |
+
+The reason of a risk, suggested limits, each container and each day are in the object: `kubectl describe workloadprofile <name>`.
+
+- The figures are per pod, for the busiest one, summed over its containers. CPU peaks are averages over five minutes, so that a moment's burst does not count; the first one takes 5 to 10 minutes. Memory peaks are single samples.
+- The suggestion is `peak / target × 1.2`, like for [optimization](#optimization).
+- A peak at a limit shows only that the need is at least that high. After raising the limit, look again.
+- The history survives rollouts and controller restarts, except for up to the last 10 minutes. It is deleted together with the Deployment.
+- Load that is rarer than `profileDays` is not seen.
+- **Profiles only advise.** Resizing does not use them yet: optimization has its own, shorter history. Nothing changes your manifests.
 
 ## Rules
 
@@ -218,6 +255,7 @@ Pushing a tag such as `v0.1.0`, or creating a [release](https://github.com/Misho
 ## Development
 
 - `internal/decision`: the rules, a pure package without a Kubernetes client.
+- `internal/profile`: the workload profiles, also without a Kubernetes client.
 - `internal/controller`: reads the cluster and sends the patches.
 - `charts/auto-resizer`: the Helm chart. `make manifests` copies the generated CRD and RBAC rules into it.
 - `make test`: unit and envtest tests. `make test-e2e`: kind with metrics-server.

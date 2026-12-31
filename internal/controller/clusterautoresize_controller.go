@@ -58,7 +58,12 @@ type ClusterAutoResizeReconciler struct {
 	// webhook, which gives the new pod its size.
 	RecreatePods bool
 
+	// ProfileReader reads the saved WorkloadProfiles once, at the start. It must not be a
+	// cache. Nil turns profiles off.
+	ProfileReader client.Reader
+
 	workloads map[types.UID]*tracked
+	profiles  profileStore
 }
 
 // tracked is what is remembered about one ReplicaSet between evaluations.
@@ -86,6 +91,8 @@ type changeKey struct {
 // +kubebuilder:rbac:groups="",resources=pods/resize,verbs=patch
 // +kubebuilder:rbac:groups="",resources=pods/eviction,verbs=create
 // +kubebuilder:rbac:groups=autoscale.example.io,resources=clusterautoresizes/status,verbs=patch
+// +kubebuilder:rbac:groups=autoscale.example.io,resources=workloadprofiles,verbs=list;create;patch
+// +kubebuilder:rbac:groups=autoscale.example.io,resources=workloadprofiles/status,verbs=patch
 // +kubebuilder:rbac:groups=metrics.k8s.io,resources=pods,verbs=get;list
 
 // Reconcile evaluates the whole cluster once and schedules the next evaluation.
@@ -100,7 +107,7 @@ func (r *ClusterAutoResizeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	var policy autoscalev1.ClusterAutoResize
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
 		if client.IgnoreNotFound(err) == nil {
-			r.workloads = nil
+			r.workloads, r.profiles = nil, profileStore{}
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -172,6 +179,8 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 	r.forgetLearned(ctx, policy, replicaSets.Items)
 	previous := r.workloads
 	r.workloads = map[types.UID]*tracked{}
+	deployments := map[types.NamespacedName]*deployment{}
+	defer func() { r.updateProfiles(ctx, spec, cfg, deployments, replicaSets.Items, now) }()
 	for i := range replicaSets.Items {
 		rs := &replicaSets.Items[i]
 		if !managed(rs.Namespace) || systemCritical(rs) || optedOut(rs) {
@@ -190,6 +199,7 @@ func (r *ClusterAutoResizeReconciler) evaluateCluster(
 				w.Pods = append(w.Pods, snapshotPod(rs, pod, metricsByPod[client.ObjectKeyFromObject(pod)], learned, now))
 			}
 		}
+		addToDeployment(deployments, rs, hpa, w.Pods)
 		if len(w.Pods) == 0 {
 			continue
 		}

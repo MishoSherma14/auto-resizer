@@ -50,6 +50,8 @@ policy:
       minimum:
         cpu: 10m
         memory: 32Mi
+    # Days of usage history in the WorkloadProfile objects. 0 turns them off.
+    # profileDays: 14
     # When not empty, only these namespaces are managed.
     includeNamespaces: []
     excludeNamespaces:

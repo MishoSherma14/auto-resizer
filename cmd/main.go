@@ -101,6 +101,7 @@ func main() {
 	if err := (&controller.ClusterAutoResizeReconciler{
 		Client:        mgr.GetClient(),
 		MetricsReader: mgr.GetAPIReader(),
+		ProfileReader: mgr.GetAPIReader(),
 		RecreatePods:  webhookOn,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "clusterautoresize")

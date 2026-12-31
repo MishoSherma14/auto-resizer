@@ -131,7 +131,7 @@ var _ = Describe("ClusterAutoResize controller", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: ns, Name: "web-1", Annotations: annotations,
 				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: "apps/v1", Kind: "Deployment", Name: deploymentName, UID: "d", Controller: &isController,
+					APIVersion: appsv1.SchemeGroupVersion.String(), Kind: deploymentKind, Name: deploymentName, UID: "d", Controller: &isController,
 				}},
 			},
 			Spec: appsv1.ReplicaSetSpec{
@@ -164,7 +164,7 @@ var _ = Describe("ClusterAutoResize controller", func() {
 		hpa := &autoscalingv2.HorizontalPodAutoscaler{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: deploymentName},
 			Spec: autoscalingv2.HorizontalPodAutoscalerSpec{
-				ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Name: deploymentName},
+				ScaleTargetRef: autoscalingv2.CrossVersionObjectReference{APIVersion: appsv1.SchemeGroupVersion.String(), Kind: deploymentKind, Name: deploymentName},
 				MaxReplicas:    4,
 				Metrics: []autoscalingv2.MetricSpec{{
 					Type: autoscalingv2.ResourceMetricSourceType,

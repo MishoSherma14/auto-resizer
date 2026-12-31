@@ -45,7 +45,16 @@ rules:
   - autoscale.example.io
   resources:
   - clusterautoresizes/status
+  - workloadprofiles/status
   verbs:
+  - patch
+- apiGroups:
+  - autoscale.example.io
+  resources:
+  - workloadprofiles
+  verbs:
+  - create
+  - list
   - patch
 - apiGroups:
   - autoscaling

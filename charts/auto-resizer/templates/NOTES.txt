@@ -3,4 +3,7 @@ Mode: {{ if .Values.policy.create }}{{ .Values.policy.spec.mode }}{{ else }}no p
 Watch the decisions:
   kubectl logs -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }} -f
 
+See which manifests ask for too little or too much (full picture after a week):
+  kubectl get workloadprofiles -A
+
 metrics-server must be running in the cluster.
