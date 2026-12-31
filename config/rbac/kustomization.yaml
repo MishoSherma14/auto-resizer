@@ -13,6 +13,9 @@ resources:
 # default, aiding admins in cluster management. Those roles are
 # not used by the auto-resize-controller itself. You can comment the following lines
 # if you do not want those helpers be installed with your Project.
+- workloadprofile_admin_role.yaml
+- workloadprofile_editor_role.yaml
+- workloadprofile_viewer_role.yaml
 - clusterautoresize_admin_role.yaml
 - clusterautoresize_editor_role.yaml
 - clusterautoresize_viewer_role.yaml

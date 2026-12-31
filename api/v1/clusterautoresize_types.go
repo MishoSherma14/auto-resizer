@@ -127,6 +127,13 @@ type ClusterAutoResizeSpec struct {
 	// +optional
 	Optimize *Optimize `json:"optimize,omitempty"`
 
+	// profileDays is how many days of usage history the WorkloadProfile objects keep.
+	// 14 when omitted, 0 turns profiles off.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=60
+	// +optional
+	ProfileDays *int32 `json:"profileDays,omitempty"`
+
 	// includeNamespaces, when not empty, are the only namespaces that are managed.
 	// +listType=set
 	// +optional

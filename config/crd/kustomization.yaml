@@ -3,6 +3,7 @@
 # It should be run by config/default
 resources:
 - bases/autoscale.example.io_clusterautoresizes.yaml
+- bases/autoscale.example.io_workloadprofiles.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

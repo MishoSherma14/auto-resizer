@@ -186,4 +186,17 @@ var _ = Describe("auto-resize-controller", Ordered, func() {
 		Expect(perPod("cpu", `{.status.conditions[?(@.type=="PodResizePending")].reason}`)).To(BeEmpty())
 		Expect(logs()).NotTo(ContainSubstring("Resize rejected"))
 	})
+
+	It("shows in the profiles which manifests ask for too little", func() {
+		profile := func(name, path string) func() (string, error) {
+			return func() (string, error) {
+				return utils.Run(exec.Command("kubectl", "get", "workloadprofile", name, "-n", testNamespace, "-o", "jsonpath="+path))
+			}
+		}
+		Eventually(profile("oom", "{.status.verdict} {.status.containers[0].memory.message}")).
+			Should(Equal("Risk OOMKilled at a limit of 40Mi"))
+		// A CPU peak takes a full five-minute slice, so this spec comes last.
+		Eventually(profile("cpu", "{.status.verdict} {.status.cpu.request}"), "11m").Should(Equal("Risk 50m"))
+		Eventually(profile("memory", "{.status.memory.peak}")).ShouldNot(BeEmpty())
+	})
 })

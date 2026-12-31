@@ -145,6 +145,14 @@ spec:
                 required:
                 - enabled
                 type: object
+              profileDays:
+                description: |-
+                  profileDays is how many days of usage history the WorkloadProfile objects keep.
+                  14 when omitted, 0 turns profiles off.
+                format: int32
+                maximum: 60
+                minimum: 0
+                type: integer
               scaleDownAfter:
                 default: 30m
                 description: scaleDownAfter is how long usage must stay below 40%

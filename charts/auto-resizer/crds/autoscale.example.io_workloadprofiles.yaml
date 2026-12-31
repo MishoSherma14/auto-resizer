@@ -1,0 +1,306 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: workloadprofiles.autoscale.example.io
+spec:
+  group: autoscale.example.io
+  names:
+    kind: WorkloadProfile
+    listKind: WorkloadProfileList
+    plural: workloadprofiles
+    shortNames:
+    - wp
+    singular: workloadprofile
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.verdict
+      name: Status
+      type: string
+    - jsonPath: .status.cpu.request
+      name: CPU Req
+      type: string
+    - jsonPath: .status.cpu.peak
+      name: CPU Peak
+      type: string
+    - jsonPath: .status.cpu.suggested
+      name: CPU Suggested
+      type: string
+    - jsonPath: .status.memory.request
+      name: Mem Req
+      type: string
+    - jsonPath: .status.memory.peak
+      name: Mem Peak
+      type: string
+    - jsonPath: .status.memory.suggested
+      name: Mem Suggested
+      type: string
+    - jsonPath: .status.daysObserved
+      name: Days
+      type: integer
+    name: v1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          WorkloadProfile shows what the pods of one Deployment really use, compared with what
+          its manifest asks for. The controller creates one for every Deployment it manages, with
+          the same name, and it is deleted together with the Deployment.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          status:
+            description: WorkloadProfileStatus is written by the controller only.
+            properties:
+              containers:
+                items:
+                  description: ContainerProfile is the profile of one container.
+                  properties:
+                    cpu:
+                      description: ResourceProfile is one resource of one container.
+                      properties:
+                        limit:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: limit is the manifest's.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        message:
+                          description: message explains a Risk.
+                          type: string
+                        peak:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: peak is the highest usage.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        request:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: request is what the manifest asks for.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        suggested:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: suggested is the request that the history supports.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        suggestedLimit:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: |-
+                            suggestedLimit is set only when the present limit is too low, for the usage or for
+                            the suggested request.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        verdict:
+                          description: Verdict is what the profile says about the
+                            manifest's requests.
+                          enum:
+                          - Risk
+                          - NoRequest
+                          - Oversized
+                          - Learning
+                          - OK
+                          type: string
+                      required:
+                      - verdict
+                      type: object
+                    history:
+                      description: history holds the days of the policy's profileDays,
+                        oldest first.
+                      items:
+                        description: DailyPeak is the highest usage of one container
+                          on one day, whichever the pod.
+                        properties:
+                          cpu:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: cpu is the highest average over five minutes.
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                          date:
+                            description: date is the day in UTC, as 2026-01-31.
+                            type: string
+                          memory:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: memory is the highest sample.
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                          oomKilledAt:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: |-
+                              oomKilledAt is the highest memory limit at which the container was OOMKilled,
+                              or 1 if it had none.
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                        required:
+                        - date
+                        type: object
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    memory:
+                      description: ResourceProfile is one resource of one container.
+                      properties:
+                        limit:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: limit is the manifest's.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        message:
+                          description: message explains a Risk.
+                          type: string
+                        peak:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: peak is the highest usage.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        request:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: request is what the manifest asks for.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        suggested:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: suggested is the request that the history supports.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        suggestedLimit:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          description: |-
+                            suggestedLimit is set only when the present limit is too low, for the usage or for
+                            the suggested request.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        verdict:
+                          description: Verdict is what the profile says about the
+                            manifest's requests.
+                          enum:
+                          - Risk
+                          - NoRequest
+                          - Oversized
+                          - Learning
+                          - OK
+                          type: string
+                      required:
+                      - verdict
+                      type: object
+                    name:
+                      type: string
+                  required:
+                  - cpu
+                  - memory
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
+              cpu:
+                description: ResourceSummary sums one resource over the containers
+                  of a pod.
+                properties:
+                  peak:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: peak is the highest usage.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  request:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: request is what the manifest asks for.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  suggested:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: suggested is the request that the history supports.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                type: object
+              daysObserved:
+                description: daysObserved is the number of days with usage data, today
+                  excluded.
+                format: int32
+                type: integer
+              memory:
+                description: ResourceSummary sums one resource over the containers
+                  of a pod.
+                properties:
+                  peak:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: peak is the highest usage.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  request:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: request is what the manifest asks for.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  suggested:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: suggested is the request that the history supports.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                type: object
+              verdict:
+                description: verdict is the most important one of all containers.
+                enum:
+                - Risk
+                - NoRequest
+                - Oversized
+                - Learning
+                - OK
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
